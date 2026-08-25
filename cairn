@@ -1411,6 +1411,9 @@ PAGE = r"""<!doctype html>
   .lamp.bad i { background: var(--brick); border-color: var(--brick); }
   .lamp.bad { color: var(--brick-ink); }
   @keyframes breathe { 0%,100% { opacity: 1 } 50% { opacity: .3 } }
+  /* a collision is global state, so it gets a masthead lamp like the others */
+  #clashHead { display: inline-flex; align-items: center; gap: 14px; }
+  #clashHead[hidden] { display: none; }
 
   /* ---------- shell ---------- */
   main { display: grid; grid-template-columns: minmax(0,1fr) 446px; overflow: hidden; }
@@ -1418,13 +1421,15 @@ PAGE = r"""<!doctype html>
   /* below the two pane threshold the whole document scrolls as one column */
   @media (max-width: 900px) {
     body { height: auto; overflow: auto; display: block; }
+    header { position: sticky; top: 0; z-index: 10; }
     main { display: block; overflow: visible; }
     .board { display: block; overflow: visible; }
     .scroll { overflow: visible; }
     .hints { position: static; }
     aside { display: block; overflow: visible; border-left: 0; border-top: 1px solid var(--rule); }
     .railhead { height: 46px; }
-    .timeline { overflow: visible; min-height: 260px; }
+    .lanes { position: static; overflow: visible; }
+    .timeline { position: static; overflow: visible; min-height: 260px; }
   }
 
   /* ribbon, scrolling register, key hints */
@@ -1454,6 +1459,16 @@ PAGE = r"""<!doctype html>
   .band.moving > h2 .k { color: var(--ink); }
   .band.blocked > h2 .k { color: var(--brick-ink); }
   .hairline { height: 1px; background: var(--rule); margin: 0 var(--gutter) 10px; }
+
+  /* finished work stays readable but never demanding: the band folds behind its count */
+  .band > h2 .disc {
+    display: flex; align-items: baseline; gap: 10px; background: none; border: 0;
+    padding: 0; cursor: pointer; border-radius: var(--r);
+    font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit;
+  }
+  .band > h2 .disc .x { color: var(--ink-5); }
+  .band > h2 .disc:hover .k { color: var(--ink-2); }
+  .band > h2 .disc:hover .x { color: var(--ink-3); }
 
   .note {
     margin: 0 var(--gutter); padding: 11px 13px; border: 1px dashed var(--rule-hi);
@@ -1587,17 +1602,116 @@ PAGE = r"""<!doctype html>
   /* ---------- agent rail ---------- */
   aside {
     border-left: 1px solid var(--rule); background: var(--ground);
-    display: grid; grid-template-rows: 46px 2px minmax(0,1fr) auto; overflow: hidden;
+    display: flex; flex-direction: column; overflow: hidden;
   }
+  /* Flex, not positional grid rows. The collision bar sets display none when it
+     has nothing to say, which drops it out of flow and shifted every later row
+     up by one, handing the timeline a 2px track row and the composer the whole
+     rail. Flex children cannot be misnumbered by a sibling leaving. */
+  .railhead { flex: 0 0 46px; }
+  .chats { flex: 0 0 auto; }
+  .clashbar { flex: 0 0 auto; }
+  .track { flex: 0 0 2px; }
+  .lanes { flex: 1 1 auto; min-height: 0; }
+  form.composer { flex: 0 0 auto; }
   .railhead { display: flex; align-items: center; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--rule); }
-  .railhead .sess { font: 11px var(--mono); color: var(--ink-5); }
-  .railhead .clock { font: 11px var(--mono); color: var(--blaze-ink); font-variant-numeric: tabular-nums; }
+  .railhead .budget { font: 11px var(--mono); color: var(--ink-5); font-variant-numeric: tabular-nums; }
+  /* at the ceiling the count gets weight, not a hue */
+  .railhead .budget.full { color: var(--ink-3); }
+  .newchat {
+    font: 10px var(--mono); text-transform: uppercase; letter-spacing: .16em;
+    background: none; border: 1px solid var(--rule-hi); color: var(--ink-4);
+    padding: 5px 10px; border-radius: var(--r); cursor: pointer;
+    transition: color var(--fast), border-color var(--fast);
+  }
+  .newchat:hover { color: var(--ink-2); border-color: var(--ink-5); }
+
+  /* ---------- chat register ----------
+     Same plumb line as the board: a 1px granite rule down the left of every row,
+     widening to 2px paper on the selected one. Compact by construction, because
+     the timeline underneath is what deserves the height. */
+  .chats {
+    list-style: none; max-height: 130px; overflow-y: auto;
+    padding: 6px 0 7px 8px; border-bottom: 1px solid var(--rule);
+  }
+  .chats .none { font: 11px var(--mono); color: var(--ink-5); padding: 4px 8px 4px 12px; }
+  .chat {
+    display: grid; grid-template-columns: minmax(0,1fr) auto;
+    border-left: 1px solid var(--rule);
+  }
+  .chat.on { border-left: 2px solid var(--ink); }
+  .chat.clash { border-left: 2px solid var(--brick); }
+  .chat.clash.on { border-left-color: var(--ink); }
+  .pick {
+    display: grid; grid-template-columns: auto minmax(0,1fr) auto auto; gap: 9px;
+    align-items: center; padding: 5px 6px 5px 11px;
+    background: none; border: 0; border-radius: var(--r); cursor: pointer;
+    text-align: left; font: inherit; color: inherit;
+    transition: background var(--fast);
+  }
+  .pick:hover { background: var(--surface); }
+  .pick i { width: 7px; height: 7px; flex: none; border: 1px solid var(--ink-6); }
+  .pick .t {
+    font: 12.5px/1.35 var(--sans); color: var(--ink-3);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pick .a {
+    font: 10.5px var(--mono); color: var(--ink-5); font-variant-numeric: tabular-nums;
+    min-width: 30px; text-align: right;
+  }
+  .pick .n {
+    font: 10.5px var(--mono); color: var(--ink-5); font-variant-numeric: tabular-nums;
+    min-width: 13px; text-align: right;
+  }
+  .chat.on .pick .t { color: var(--ink); }
+  /* work underway is paper, exactly as it is in the ribbon and the in progress band */
+  .chat.run .pick i { background: var(--ink); border-color: var(--ink); animation: breathe 1.5s ease-in-out infinite; }
+  .chat.run .pick .t, .chat.run .pick .a { color: var(--ink); }
+  /* a finished chat you have not read yet is the one thing in the rail that wants you */
+  .pick .a.new { color: var(--blaze-ink); }
+  /* obstruction */
+  .chat.clash .pick i { background: var(--brick); border-color: var(--brick); animation: none; }
+  .chat.clash .pick .t, .chat.clash .pick .a { color: var(--brick-ink); }
+  .act {
+    font: 10px var(--mono); text-transform: uppercase; letter-spacing: .1em;
+    background: none; border: 0; color: var(--ink-5); cursor: pointer;
+    padding: 0 8px; min-width: 40px; border-radius: var(--r);
+    transition: color var(--fast);
+  }
+  .act:hover { color: var(--ink-2); }
+
+  /* ---------- collision banner ----------
+     One shared working tree, two writers. Visible from any chat, because the
+     chat it names may not be the one you are looking at. */
+  .clashbar { border-bottom: 1px solid var(--brick); background: var(--brick-ground); }
+  .clashbar[hidden] { display: none; }
+  .clash1 { display: grid; grid-template-columns: minmax(0,1fr) auto; border-left: 2px solid var(--brick); }
+  .clash1 + .clash1 { border-top: 1px solid var(--brick); }
+  .jump {
+    display: block; text-align: left; background: none; border: 0; cursor: pointer;
+    padding: 8px 8px 9px 11px; font: inherit; color: inherit; border-radius: var(--r);
+  }
+  .jump b {
+    display: block; font: 600 10px var(--mono); text-transform: uppercase;
+    letter-spacing: .16em; color: var(--brick-ink);
+  }
+  .jump .who {
+    display: block; margin-top: 5px; font: 12px var(--mono); color: var(--ink-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .jump:hover .who { color: var(--ink); }
+  .jump .f { display: block; margin-top: 3px; font: 11.5px/1.5 var(--mono); color: var(--brick-ink); word-break: break-all; }
+  .jump .sub { display: block; margin-top: 5px; font: 11.5px/1.45 var(--sans); color: var(--ink-4); }
+
   .track { background: var(--rule); overflow: hidden; }
   .track i { display: block; width: 34%; height: 100%; background: var(--blaze); transform: translateX(-100%); }
   .track.run i { animation: sweep 1.5s linear infinite; }
   @keyframes sweep { from { transform: translateX(-100%) } to { transform: translateX(300%) } }
 
-  .timeline { position: relative; overflow-y: auto; padding: 14px 0 18px; }
+  /* ---------- timelines, one per chat, stacked in one box ---------- */
+  .lanes { position: relative; overflow: hidden; }
+  .timeline { position: absolute; inset: 0; overflow-y: auto; padding: 14px 0 18px; }
+  .timeline[hidden] { display: none; }
   .timeline::before { content: ""; position: absolute; left: 76px; top: 0; bottom: 0; width: 1px; background: var(--rule); }
   .timeline.blank::before { display: none; }
   .ev { position: relative; padding: 5px 16px 5px 90px; min-height: 24px; }
@@ -1607,8 +1721,43 @@ PAGE = r"""<!doctype html>
   .ev.meta { color: var(--ink-4); font: 11px var(--mono); }
   .ev.meta .p { color: var(--ink-2); font-family: var(--sans); font-size: 12.5px; display: block; margin-top: 3px; max-width: 44ch; }
 
-  .ev.say { font: 13px/1.55 var(--sans); color: var(--ink-2); white-space: pre-wrap; max-width: 46ch; }
+  .ev.say { font: 13px/1.55 var(--sans); color: var(--ink-2); }
   .ev.say::before { top: 12px; height: 1px; width: 9px; left: 72px; border: 0; background: var(--ink-6); }
+
+  /* ---------- what the agent said, with the markdown it says it in ----------
+     A feed, not a document viewer. Anything unsupported prints as it arrived. */
+  .md > * + * { margin-top: 9px; }
+  .md .mp { white-space: pre-wrap; max-width: 46ch; }
+  .md .mlist { margin-left: 17px; max-width: 44ch; }
+  .md .mlist li { margin-top: 3px; }
+  .md .mlist li::marker { color: var(--ink-5); }
+  .md .tick {
+    font: 11.5px var(--mono); color: var(--ink); background: var(--surface-hi);
+    border: 1px solid var(--rule-hi); border-radius: var(--r); padding: 1px 4px;
+    word-break: break-all;
+  }
+  .md .mcode {
+    border-left: 2px solid var(--rule-hi); background: var(--surface);
+    border-radius: var(--r); padding: 8px 0 9px 11px;
+  }
+  .md .mcode .cap { display: block; margin-bottom: 6px; }
+  .md .mcode pre { font: 11.5px/1.55 var(--mono); color: var(--ink-2); overflow-x: auto; padding-right: 11px; }
+  /* the rail is 446px, so a wide table scrolls inside itself rather than widening the page */
+  .md .mtable { overflow-x: auto; border: 1px solid var(--rule); border-radius: var(--r); }
+  .md .mtable table { border-collapse: collapse; min-width: 100%; }
+  .md .mtable th, .md .mtable td {
+    text-align: left; padding: 5px 11px; border-top: 1px solid var(--rule);
+    white-space: nowrap; vertical-align: baseline;
+  }
+  .md .mtable thead th { border-top: 0; background: var(--surface); }
+  .md .mtable th {
+    font: 10px var(--mono); text-transform: uppercase; letter-spacing: .14em; color: var(--ink-5);
+  }
+  .md .mtable td { font: 12px/1.5 var(--mono); color: var(--ink-2); }
+  .md .mtable th.ar, .md .mtable td.ar { text-align: right; }
+  .md .mtable th.ac, .md .mtable td.ac { text-align: center; }
+  /* inside the panel a code span is already in the mono face, so drop the chrome */
+  .md .mtable .tick, .md .mcode .tick { border: 0; background: none; padding: 0; color: var(--ink); }
 
   .ev.tool .line { display: flex; align-items: baseline; gap: 9px; }
   .ev.tool .name { font: 600 12px var(--mono); color: var(--ink); letter-spacing: .02em; }
@@ -1634,12 +1783,30 @@ PAGE = r"""<!doctype html>
   .ev.oops { font: 11.5px/1.5 var(--mono); color: var(--brick-ink); white-space: pre-wrap; max-width: 46ch; }
   .ev.oops::before { background: var(--brick); border-color: var(--brick); }
 
+  /* the one entry allowed to break the register: it lies across the plumb line */
+  .ev.clash {
+    padding: 9px 12px 10px 13px; margin: 7px 14px 9px 14px;
+    border-left: 2px solid var(--brick); background: var(--brick-ground); min-height: 0;
+  }
+  .ev.clash::before { display: none; }
+  .ev.clash .ts { position: static; display: block; margin-bottom: 5px; }
+  .ev.clash b {
+    display: block; font: 600 10px var(--mono); text-transform: uppercase;
+    letter-spacing: .16em; color: var(--brick-ink); margin-bottom: 6px;
+  }
+  .ev.clash .f { display: block; font: 11.5px/1.55 var(--mono); color: var(--ink-2); word-break: break-all; }
+  .ev.clash .sub { display: block; margin-top: 6px; font: 12px/1.45 var(--sans); color: var(--brick-ink); max-width: 44ch; }
+
   .blankslate { padding: 4px 16px 0 16px; }
   .blankslate .cap { display: block; margin-bottom: 7px; }
   .blankslate p { font: 12.5px/1.6 var(--sans); color: var(--ink-5); max-width: 40ch; }
 
   /* ---------- composer ---------- */
-  form.composer { border-top: 1px solid var(--rule); padding: 12px 16px 13px; display: grid; gap: 9px; background: var(--ground); }
+  form.composer { border-top: 1px solid var(--rule); padding: 11px 16px 13px; display: grid; gap: 8px; background: var(--ground); }
+  .aim { display: flex; align-items: baseline; gap: 8px; font: 11px var(--mono); }
+  .aim .t { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .aim .st { color: var(--ink); flex: none; }
+  .aim .s { color: var(--ink-5); flex: none; }
   form.composer textarea {
     resize: none; width: 100%; font: 12.5px/1.55 var(--mono); padding: 9px 11px;
     background: var(--surface); color: var(--ink); border: 1px solid var(--rule-hi);
@@ -1696,6 +1863,10 @@ PAGE = r"""<!doctype html>
     <span class="repo" id="repo"></span>
     <span class="mapnote" id="mapnote"></span>
     <span class="grow"></span>
+    <span id="clashHead" hidden>
+      <span class="lamp bad" id="clashLamp"><i></i><span id="clashWord"></span></span>
+      <span class="vrule"></span>
+    </span>
     <span class="lamp" id="agentLamp"><i></i><span id="agentWord">agent</span></span>
     <span class="vrule"></span>
     <span class="lamp" id="linkLamp"><i></i><span id="linkWord">connecting</span></span>
@@ -1710,21 +1881,39 @@ PAGE = r"""<!doctype html>
         <span><kbd>&#8629;</kbd> open</span>
         <span><kbd>1</kbd>to<kbd>4</kbd> status</span>
         <span><kbd>/</kbd> prompt</span>
+        <span><kbd>[</kbd><kbd>]</kbd> chat</span>
+        <span><kbd>a</kbd> new chat</span>
         <span><kbd>?</kbd> keys</span>
       </div>
     </div>
 
     <aside>
       <div class="railhead">
-        <span class="cap">agent</span>
-        <span class="sess" id="sess"></span>
+        <span class="cap">chats</span>
+        <span class="budget num" id="budget"></span>
         <span class="grow"></span>
-        <span class="clock" id="clock"></span>
+        <button type="button" class="newchat" id="newChat">new</button>
       </div>
+      <ul class="chats" id="chats" aria-label="chats"></ul>
+      <div class="clashbar" id="clashbar" hidden></div>
       <div class="track" id="track"><i></i></div>
-      <div class="timeline blank" id="timeline"></div>
+      <div class="lanes" id="lanes">
+        <div class="timeline blank" id="nolane">
+          <div class="blankslate">
+            <span class="cap">no chat open</span>
+            <p>Press new above, or the a key. A prompt sent with no chat selected opens one, titled from what you asked.</p>
+          </div>
+        </div>
+      </div>
       <form class="composer" id="composer">
         <div class="refuse" id="refuse" hidden></div>
+        <div class="aim">
+          <span class="cap">to</span>
+          <span class="t" id="aimTitle"></span>
+          <span class="st" id="aimState"></span>
+          <span class="grow"></span>
+          <span class="s" id="aimSess"></span>
+        </div>
         <textarea id="prompt" rows="2" placeholder="Hand it a feature. Watch what it actually does."></textarea>
         <div class="cbar">
           <span class="cap" id="chint">enter runs, shift enter breaks a line</span>
@@ -1742,6 +1931,9 @@ PAGE = r"""<!doctype html>
         <dt><kbd>&#8595;</kbd><kbd>&#8593;</kbd></dt><dd>Same as j and k</dd>
         <dt><kbd>&#8629;</kbd></dt><dd>Open or close the selected issue</dd>
         <dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd></dt><dd>Set open, in progress, closed, dropped</dd>
+        <dt><kbd>[</kbd><kbd>]</kbd></dt><dd>Previous and next chat in the rail</dd>
+        <dt><kbd>a</kbd></dt><dd>Open a new chat</dd>
+        <dt><kbd>x</kbd></dt><dd>Close the selected chat, once it has stopped working</dd>
         <dt><kbd>/</kbd></dt><dd>Focus the prompt</dd>
         <dt><kbd>esc</kbd></dt><dd>Leave the prompt, then close the detail</dd>
         <dt><kbd>?</kbd></dt><dd>This list</dd>
@@ -1755,23 +1947,37 @@ var API = "";
 
 var STATUSES = ["open", "in_progress", "closed", "dropped"];
 var STATUS_WORD = { open: "open", in_progress: "in progress", closed: "closed", dropped: "dropped" };
+var CROSS = String.fromCharCode(215);
+/* This file is embedded in a Python triple quoted string, so it may not contain a
+   backtick or a backslash. Both characters are built by code point instead. */
+var TICK = String.fromCharCode(96);
+var FENCE = TICK + TICK + TICK;
+var NL = String.fromCharCode(10);
 
 var state = {
   issues: [],
   order: [],
   selected: null,
   expanded: null,
-  running: false,
   editable: true,
   loadError: null,
   cycles: [],
   agent: { available: true },
   pending: {},
-  startedAt: 0,
-  lastStamp: ""
+  /* finished work is readable but never demanding, so the closed band starts folded.
+     nothing about this is remembered across reloads. */
+  closedOpen: false,
+  chats: [],
+  chat: null,
+  limit: 3
 };
 
-var toolRows = {};
+/* one lane per chat: its own timeline node, its own pending tool rows, its own
+   scroll position. events route here by the chat field they now carry. */
+var lanes = {};
+var chatUI = {};
+var chatSig = "";
+var clashSig = "";
 var timer = null;
 
 function el(id) { return document.getElementById(id); }
@@ -1783,6 +1989,10 @@ function make(tag, cls, text) {
 }
 function pad(n) { return (n < 10 ? "0" : "") + n; }
 function stamp(d) { return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+function clockOf(ms) {
+  var s = Math.round(ms / 1000);
+  return Math.floor(s / 60) + ":" + pad(s % 60);
+}
 
 function laneOf(i) {
   if (i.status === "closed" || i.status === "dropped") { return "done"; }
@@ -1821,6 +2031,25 @@ function bandHead(word, count) {
   return h;
 }
 
+function foldHead(word, count) {
+  var h = make("h2", "cap");
+  var b = make("button", "disc");
+  b.type = "button";
+  b.setAttribute("aria-expanded", String(state.closedOpen));
+  if (state.closedOpen) { b.setAttribute("aria-controls", "closedband"); }
+  b.appendChild(make("span", "k", word));
+  b.appendChild(make("span", "c num", count));
+  b.appendChild(make("span", "x", state.closedOpen ? "hide" : "show"));
+  b.onclick = function () {
+    state.closedOpen = !state.closedOpen;
+    render();
+    var again = el("scroll").querySelector(".disc");
+    if (again) { again.focus({ preventScroll: true }); }
+  };
+  h.appendChild(b);
+  return h;
+}
+
 function readyRow(issue) {
   var b = make("button", "row");
   var head = make("div", "head");
@@ -1848,7 +2077,7 @@ function blockedRow(issue) {
 function doneRow(issue) {
   var b = make("button", "row");
   b.appendChild(make("span", "id", issue.id));
-  var t = make("span", "ti" + (issue.status === "dropped" ? " ti dropped" : ""), issue.title);
+  var t = make("span", "ti", issue.title);
   if (issue.status === "dropped") { t.className = "ti dropped"; }
   b.appendChild(t);
   b.appendChild(make("span", "pr num", "P" + issue.priority));
@@ -1914,12 +2143,15 @@ function detailPanel(issue, isCard) {
 
 function mountItem(issue, kind, host) {
   var wrap = make("div", "item " + kind + " p" + issue.priority);
-  if (state.selected === issue.id) { wrap.classList.add("on"); }
+  var chosen = state.selected === issue.id;
+  if (chosen) { wrap.classList.add("on"); }
   if (state.pending[issue.id]) { wrap.classList.add("pending"); }
   var card = kind.indexOf("ready") === 0;
   var row = card ? readyRow(issue) : (kind === "blk" ? blockedRow(issue) : doneRow(issue));
   row.setAttribute("aria-expanded", String(state.expanded === issue.id));
   row.setAttribute("aria-label", issue.id + " " + issue.title);
+  /* selection was carried only by a class, which a screen reader cannot see */
+  if (chosen) { row.setAttribute("aria-current", "true"); }
   row.onclick = function () {
     state.selected = issue.id;
     state.expanded = state.expanded === issue.id ? null : issue.id;
@@ -1942,6 +2174,24 @@ function band(bandClass, word, items, itemKind, host, emptyNode) {
   items.forEach(function (i) {
     state.order.push(i.id);
     mountItem(i, itemKind, sec);
+  });
+}
+
+/* the closed band, folded behind its count. while it is folded its rows are not
+   mounted at all, which keeps j and k from walking into invisible register. */
+function foldBand(items, host) {
+  if (!items.length) { return; }
+  var sec = make("section", "band done");
+  sec.appendChild(foldHead("closed", items.length));
+  sec.appendChild(make("div", "hairline"));
+  host.appendChild(sec);
+  if (!state.closedOpen) { return; }
+  var body = make("div", "bandbody");
+  body.id = "closedband";
+  sec.appendChild(body);
+  items.forEach(function (i) {
+    state.order.push(i.id);
+    mountItem(i, "done", body);
   });
 }
 
@@ -1978,31 +2228,31 @@ function render() {
     return;
   }
 
-  var lanes = { ready: [], moving: [], blocked: [], done: [] };
-  state.issues.forEach(function (i) { lanes[laneOf(i)].push(i); });
+  var groups = { ready: [], moving: [], blocked: [], done: [] };
+  state.issues.forEach(function (i) { groups[laneOf(i)].push(i); });
 
   var byPriority = function (a, b) {
     var d = priorityRank(a) - priorityRank(b);
     return d !== 0 ? d : (a.id < b.id ? -1 : 1);
   };
-  lanes.ready.sort(byPriority);
-  lanes.moving.sort(byPriority);
-  lanes.blocked.sort(byPriority);
-  lanes.done.sort(function (a, b) {
+  groups.ready.sort(byPriority);
+  groups.moving.sort(byPriority);
+  groups.blocked.sort(byPriority);
+  groups.done.sort(function (a, b) {
     var ca = a.closed || "", cb = b.closed || "";
     if (ca !== cb) { return ca < cb ? 1 : -1; }
     return a.id < b.id ? 1 : -1;
   });
 
-  band("moving", "in progress", lanes.moving, "ready moving", host);
+  band("moving", "in progress", groups.moving, "ready moving", host);
 
   var emptyReady = make("div", "note");
   emptyReady.appendChild(make("span", null, "nothing is ready"));
   emptyReady.appendChild(make("span", "sub", "every open issue is blocked or already moving. clear a blocker, or file the next one."));
-  band("ready", "ready", lanes.ready, "ready", host, emptyReady);
+  band("ready", "ready", groups.ready, "ready", host, emptyReady);
 
-  band("blocked", "blocked", lanes.blocked, "blk", host);
-  band("done", "closed", lanes.done, "done", host);
+  band("blocked", "blocked", groups.blocked, "blk", host);
+  foldBand(groups.done, host);
 }
 
 function focusSelected() {
@@ -2017,7 +2267,7 @@ function focusSelected() {
 
 function setStatus(id, status) {
   if (!state.editable) {
-    pushEvent({ kind: "error", text: "the server refuses edits: allow is " + state.allow });
+    pushLocal({ kind: "error", text: "the server refuses edits: allow is " + state.allow });
     return;
   }
   var issue = null;
@@ -2049,7 +2299,7 @@ function setStatus(id, status) {
     delete state.pending[id];
     issue.status = before;
     issue.closed = beforeClosed;
-    pushEvent({ kind: "error", text: "rejected: " + id + " stays " + STATUS_WORD[before] + ". " + err.message });
+    pushLocal({ kind: "error", text: "rejected: " + id + " stays " + STATUS_WORD[before] + ". " + err.message });
     render();
     var idx = state.order.indexOf(id);
     var rows = el("scroll").querySelectorAll(".item");
@@ -2072,7 +2322,7 @@ function load() {
     var note = el("mapnote");
     note.textContent = (data.map && data.map.note) ? data.map.note : "";
     note.className = "mapnote" + (data.map && data.map.stale ? " stale" : "");
-    paintAgentLamp();
+    paintChats();
     render();
   }).catch(function (err) {
     state.loadError = err.message;
@@ -2080,9 +2330,293 @@ function load() {
   });
 }
 
-/* ---------------- agent lamp and clock ---------------- */
+/* ---------------- chats ---------------- */
 
-function paintAgentLamp() {
+function chatById(id) {
+  var hit = null;
+  state.chats.forEach(function (c) { if (c.id === id) { hit = c; } });
+  return hit;
+}
+
+function runningNow() {
+  var n = 0;
+  Object.keys(lanes).forEach(function (id) { if (lanes[id].running) { n += 1; } });
+  return n;
+}
+
+function laneFor(id) {
+  if (lanes[id]) { return lanes[id]; }
+  var node = make("div", "timeline blank");
+  node.setAttribute("role", "region");
+  node.setAttribute("aria-label", "timeline for chat " + id);
+  node.hidden = true;
+  el("lanes").appendChild(node);
+  lanes[id] = {
+    id: id, node: node, tools: {}, stick: true, top: 0,
+    running: false, startedAt: 0, lastStamp: "", unseen: 0, clash: null
+  };
+  blankInto(node);
+  return lanes[id];
+}
+
+function loadChats() {
+  return fetch(API + "/api/chats").then(function (res) {
+    if (!res.ok) { throw new Error("server said " + res.status); }
+    return res.json();
+  }).then(function (data) {
+    state.chats = data.chats || [];
+    if (typeof data.limit === "number") { state.limit = data.limit; }
+    reconcile();
+  }).catch(function (err) {
+    noteRefusal("cannot read the chat list: " + err.message);
+  });
+}
+
+function reconcile() {
+  var ids = state.chats.map(function (c) { return c.id; });
+  Object.keys(lanes).forEach(function (id) {
+    if (ids.indexOf(id) < 0) {
+      if (lanes[id].node.parentNode) { lanes[id].node.parentNode.removeChild(lanes[id].node); }
+      delete lanes[id];
+    }
+  });
+  state.chats.forEach(function (c) {
+    var lane = laneFor(c.id);
+    lane.running = !!c.running;
+    if (!lane.running) { lane.startedAt = 0; }
+  });
+  if (state.chat && ids.indexOf(state.chat) < 0) { state.chat = null; }
+  if (!state.chat && ids.length) { state.chat = ids[0]; }
+
+  var sig = ids.join(" ");
+  if (sig !== chatSig) { chatSig = sig; buildChats(); }
+  showLane();
+  paintChats();
+}
+
+function buildChats() {
+  var host = el("chats");
+  host.textContent = "";
+  chatUI = {};
+  if (!state.chats.length) {
+    host.appendChild(make("li", "none", "no chat open"));
+    return;
+  }
+  state.chats.forEach(function (c) {
+    var li = make("li", "chat");
+    var pick = make("button", "pick");
+    pick.type = "button";
+    var mark = make("i");
+    var ttl = make("span", "t", c.title);
+    var act = make("span", "a");
+    var num = make("span", "n");
+    pick.appendChild(mark);
+    pick.appendChild(ttl);
+    pick.appendChild(act);
+    pick.appendChild(num);
+    pick.onclick = function () { selectChat(c.id); focusChat(); };
+    var btn = make("button", "act");
+    btn.type = "button";
+    btn.onclick = function (e) { e.stopPropagation(); chatAction(c.id); };
+    li.appendChild(pick);
+    li.appendChild(btn);
+    host.appendChild(li);
+    chatUI[c.id] = { li: li, pick: pick, mark: mark, ttl: ttl, act: act, num: num, btn: btn };
+  });
+}
+
+/* painted in place rather than rebuilt, so the clock ticking on a background
+   chat never steals focus from the row you are on */
+function paintChats() {
+  state.chats.forEach(function (c) {
+    var u = chatUI[c.id];
+    if (!u) { return; }
+    var lane = laneFor(c.id);
+    var on = c.id === state.chat;
+    u.li.className = "chat" + (on ? " on" : "") + (lane.running ? " run" : "") + (lane.clash ? " clash" : "");
+    if (on) { u.pick.setAttribute("aria-current", "true"); } else { u.pick.removeAttribute("aria-current"); }
+    u.ttl.textContent = c.title;
+    u.num.textContent = String(c.turns);
+
+    var word = "", cls = "a", said = "";
+    if (lane.running) {
+      if (lane.startedAt) { word = clockOf(Date.now() - lane.startedAt); }
+      said = ", working";
+    } else if (lane.unseen) {
+      word = "+" + lane.unseen;
+      cls = "a new";
+      said = ", " + lane.unseen + " unread";
+    }
+    u.act.className = cls;
+    u.act.textContent = word;
+    if (lane.clash) { said = said + ", collision on " + lane.clash.length + " shared files"; }
+    u.pick.setAttribute("aria-label",
+      "chat " + c.id + " " + c.title + ", " + c.turns +
+      (c.turns === 1 ? " turn" : " turns") + said);
+    u.btn.textContent = lane.running ? "stop" : CROSS;
+    u.btn.setAttribute("aria-label", (lane.running ? "stop chat " : "close chat ") + c.title);
+    u.btn.title = lane.running ? "stop this turn" : "close this chat";
+  });
+
+  var n = runningNow();
+  var b = el("budget");
+  b.textContent = n + " of " + state.limit + " running";
+  b.className = "budget num" + (n >= state.limit ? " full" : "");
+  el("track").className = "track" + (state.chat && lanes[state.chat] && lanes[state.chat].running ? " run" : "");
+  paintAgentLamp(n);
+  paintClash();
+  paintAim();
+  syncTimer();
+}
+
+function selectChat(id) {
+  if (!id || id === state.chat) { return; }
+  state.chat = id;
+  showLane();
+  paintChats();
+}
+
+function stepChat(step) {
+  if (!state.chats.length) { return; }
+  var ids = state.chats.map(function (c) { return c.id; });
+  var idx = ids.indexOf(state.chat);
+  idx = idx < 0 ? (step > 0 ? 0 : ids.length - 1) : idx + step;
+  if (idx < 0) { idx = 0; }
+  if (idx > ids.length - 1) { idx = ids.length - 1; }
+  selectChat(ids[idx]);
+  focusChat();
+}
+
+function focusChat() {
+  var u = chatUI[state.chat];
+  if (u) { u.pick.focus({ preventScroll: true }); }
+}
+
+function showLane() {
+  Object.keys(lanes).forEach(function (id) {
+    var lane = lanes[id];
+    var on = id === state.chat;
+    if (!on && !lane.node.hidden) {
+      lane.top = lane.node.scrollTop;
+      lane.stick = nearBottom(lane.node);
+    }
+    lane.node.hidden = !on;
+    if (on) {
+      lane.unseen = 0;
+      lane.node.scrollTop = lane.stick ? lane.node.scrollHeight : lane.top;
+    }
+  });
+  el("nolane").hidden = !!state.chat;
+}
+
+function openChat() {
+  el("refuse").hidden = true;
+  return fetch(API + "/api/chats", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({})
+  }).then(function (res) {
+    if (res.ok) { return res.json(); }
+    return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+  }).then(function (c) {
+    state.chat = c.id;
+    return loadChats();
+  }).then(function () {
+    focusChat();
+  }).catch(function (err) {
+    noteRefusal(err.message);
+  });
+}
+
+function chatAction(id) {
+  var lane = lanes[id];
+  if (lane && lane.running) { stopChat(id); return; }
+  closeChat(id);
+}
+
+function stopChat(id) {
+  if (!id) { return; }
+  el("refuse").hidden = true;
+  fetch(API + "/api/chats/" + encodeURIComponent(id) + "/stop", { method: "POST" })
+    .then(function (res) {
+      if (res.ok) { return null; }
+      return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+    }).catch(function (err) {
+      noteRefusal(err.message);
+      pushLocal({ kind: "error", text: err.message });
+    });
+}
+
+function closeChat(id) {
+  if (!id) { return; }
+  el("refuse").hidden = true;
+  fetch(API + "/api/chats/" + encodeURIComponent(id) + "/close", { method: "POST" })
+    .then(function (res) {
+      if (res.ok) { return res.json(); }
+      return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+    }).then(function () {
+      if (state.chat === id) {
+        var ids = state.chats.map(function (c) { return c.id; });
+        var idx = ids.indexOf(id);
+        state.chat = ids[idx + 1] || ids[idx - 1] || null;
+      }
+      return loadChats();
+    }).catch(function (err) {
+      noteRefusal(err.message);
+      pushLocal({ kind: "error", text: err.message });
+    });
+}
+
+/* ---------------- collision ---------------- */
+
+function paintClash() {
+  var live = [];
+  state.chats.forEach(function (c) {
+    var lane = lanes[c.id];
+    if (lane && lane.clash && lane.clash.length) {
+      live.push({ id: c.id, title: c.title, files: lane.clash });
+    }
+  });
+  var sig = live.map(function (x) { return x.id + ":" + x.files.join(","); }).join("|");
+  if (sig === clashSig) { return; }
+  clashSig = sig;
+
+  var bar = el("clashbar");
+  bar.textContent = "";
+  bar.hidden = live.length === 0;
+  live.forEach(function (x) {
+    var box = make("div", "clash1");
+    var go = make("button", "jump");
+    go.type = "button";
+    go.appendChild(make("b", null, "collision"));
+    go.appendChild(make("span", "who", x.id + "  " + x.title));
+    x.files.forEach(function (f) { go.appendChild(make("span", "f", f)); });
+    go.appendChild(make("span", "sub", "another running chat has written these same files in the one shared working tree."));
+    go.setAttribute("aria-label",
+      "go to chat " + x.title + ", collision on " + x.files.join(" "));
+    go.onclick = function () { selectChat(x.id); focusChat(); };
+    var hush = make("button", "act", "clear");
+    hush.type = "button";
+    hush.setAttribute("aria-label", "clear the collision warning for " + x.title);
+    hush.onclick = function () {
+      if (lanes[x.id]) { lanes[x.id].clash = null; }
+      paintChats();
+    };
+    box.appendChild(go);
+    box.appendChild(hush);
+    bar.appendChild(box);
+  });
+
+  var head = el("clashHead");
+  head.hidden = live.length === 0;
+  el("clashWord").textContent = live.length === 1
+    ? "collision " + live[0].id
+    : "collision in " + live.length + " chats";
+}
+
+/* ---------------- agent lamp ---------------- */
+
+function paintAgentLamp(n) {
   var lamp = el("agentLamp"), word = el("agentWord");
   var box = el("prompt"), btn = el("runBtn");
   if (!state.agent.available) {
@@ -2094,47 +2628,280 @@ function paintAgentLamp() {
     return;
   }
   box.disabled = false;
-  btn.disabled = state.running;
-  if (state.running) {
+  btn.disabled = false;
+  el("chint").textContent = "enter runs, shift enter breaks a line";
+  if (n > 0) {
     lamp.className = "lamp work";
-    word.textContent = "working";
+    word.textContent = n > 1 ? "working, " + n + " chats" : "working";
   } else {
     lamp.className = "lamp on";
     word.textContent = "agent idle";
   }
 }
 
-function tickClock() {
-  if (!state.running) { el("clock").textContent = ""; return; }
-  var s = Math.round((Date.now() - state.startedAt) / 1000);
-  el("clock").textContent = Math.floor(s / 60) + ":" + pad(s % 60);
+function paintAim() {
+  var c = state.chat ? chatById(state.chat) : null;
+  var lane = state.chat ? lanes[state.chat] : null;
+  var box = el("prompt");
+  if (!c) {
+    el("aimTitle").textContent = "a new chat";
+    el("aimState").textContent = "";
+    el("aimSess").textContent = "";
+    if (!box.disabled) { box.placeholder = "Hand it a feature. Watch what it actually does."; }
+    return;
+  }
+  el("aimTitle").textContent = c.id + "  " + c.title;
+  el("aimState").textContent = lane && lane.running ? "working" : "";
+  el("aimSess").textContent = c.session ? "session " + String(c.session).slice(0, 8) : "";
+  if (!box.disabled) {
+    box.placeholder = c.turns > 0
+      ? "Say the next thing to " + c.id + "."
+      : "Hand it a feature. Watch what it actually does.";
+  }
+}
+
+function syncTimer() {
+  var any = runningNow() > 0;
+  if (any && !timer) { timer = setInterval(paintChats, 1000); }
+  if (!any && timer) { clearInterval(timer); timer = null; }
+}
+
+/* ---------------- markdown, only as much as an agent reply actually uses ----------------
+   Tables, inline code, fenced blocks, bold, and both kinds of list. Every value
+   arrives from a model reading files a person wrote, so it is hostile input:
+   nothing here builds markup from a string, every leaf goes in as text. Anything
+   this does not understand is printed exactly as it arrived rather than dropped. */
+
+function inline(host, s) {
+  var i = 0, buf = "";
+  var flush = function () {
+    if (buf) { host.appendChild(document.createTextNode(buf)); buf = ""; }
+  };
+  while (i < s.length) {
+    var ch = s.charAt(i);
+    if (ch === TICK) {
+      var end = s.indexOf(TICK, i + 1);
+      if (end > i + 1) {
+        flush();
+        host.appendChild(make("code", "tick", s.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+    } else if (ch === "*" && s.charAt(i + 1) === "*") {
+      var stop = s.indexOf("**", i + 2);
+      if (stop > i + 2) {
+        flush();
+        host.appendChild(make("b", null, s.slice(i + 2, stop)));
+        i = stop + 2;
+        continue;
+      }
+    }
+    /* an unclosed delimiter is not a delimiter: it prints as the character it is */
+    buf += ch;
+    i += 1;
+  }
+  flush();
+}
+
+function cellsOf(line) {
+  var s = line.trim();
+  if (s.charAt(0) === "|") { s = s.slice(1); }
+  if (s.charAt(s.length - 1) === "|") { s = s.slice(0, s.length - 1); }
+  return s.split("|").map(function (c) { return c.trim(); });
+}
+
+function isAlign(line) {
+  if (line.indexOf("|") < 0) { return false; }
+  var cells = cellsOf(line);
+  if (!cells.length) { return false; }
+  var ok = true;
+  cells.forEach(function (c) {
+    var dash = false;
+    if (!c.length) { ok = false; }
+    for (var i = 0; i < c.length; i++) {
+      var ch = c.charAt(i);
+      if (ch === "-") { dash = true; }
+      else if (ch !== ":") { ok = false; }
+    }
+    if (!dash) { ok = false; }
+  });
+  return ok;
+}
+
+function alignOf(c) {
+  var left = c.charAt(0) === ":";
+  var right = c.charAt(c.length - 1) === ":";
+  if (left && right) { return "ac"; }
+  if (right) { return "ar"; }
+  return "";
+}
+
+function bullet(t) {
+  var c = t.charAt(0);
+  return (c === "-" || c === "*" || c === "+") && t.charAt(1) === " ";
+}
+
+function ordinal(t) {
+  var i = 0;
+  while (i < t.length && t.charAt(i) >= "0" && t.charAt(i) <= "9") { i += 1; }
+  if (!i) { return 0; }
+  var c = t.charAt(i);
+  if ((c === "." || c === ")") && t.charAt(i + 1) === " ") { return Number(t.slice(0, i)) || 1; }
+  return 0;
+}
+
+function startsTable(lines, i) {
+  return lines[i].indexOf("|") >= 0 && i + 1 < lines.length && isAlign(lines[i + 1]);
+}
+
+function fenceBlock(host, lines, i) {
+  var lang = lines[i].trim().slice(FENCE.length).trim();
+  var body = [];
+  var j = i + 1;
+  while (j < lines.length) {
+    if (lines[j].trim().indexOf(FENCE) === 0) { j += 1; break; }
+    body.push(lines[j]);
+    j += 1;
+  }
+  var box = make("div", "mcode");
+  if (lang) { box.appendChild(make("span", "cap", lang)); }
+  box.appendChild(make("pre", null, body.join(NL)));
+  host.appendChild(box);
+  return j;
+}
+
+function tableBlock(host, lines, i) {
+  var head = cellsOf(lines[i]);
+  var align = cellsOf(lines[i + 1]).map(alignOf);
+  var j = i + 2;
+  var rows = [];
+  while (j < lines.length) {
+    var t = lines[j].trim();
+    if (!t || t.indexOf("|") < 0) { break; }
+    rows.push(cellsOf(lines[j]));
+    j += 1;
+  }
+
+  var box = make("div", "mtable");
+  var table = make("table");
+  var thead = make("thead");
+  var hr = make("tr");
+  head.forEach(function (c, n) {
+    var th = make("th", align[n] || null);
+    th.setAttribute("scope", "col");
+    inline(th, c);
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  var tbody = make("tbody");
+  rows.forEach(function (cells) {
+    var tr = make("tr");
+    var wide = Math.max(head.length, cells.length);
+    for (var n = 0; n < wide; n++) {
+      var td = make("td", align[n] || null);
+      inline(td, cells[n] === undefined ? "" : cells[n]);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  box.appendChild(table);
+  host.appendChild(box);
+  return j;
+}
+
+function listBlock(host, lines, i, ord) {
+  var list = make(ord ? "ol" : "ul", "mlist");
+  var first = ord ? ordinal(lines[i].trim()) : 0;
+  if (ord && first > 1) { list.setAttribute("start", String(first)); }
+  while (i < lines.length) {
+    var t = lines[i].trim();
+    var mark = ord ? ordinal(t) : (bullet(t) ? 1 : 0);
+    if (!mark) { break; }
+    var text;
+    if (ord) {
+      var k = 0;
+      while (t.charAt(k) >= "0" && t.charAt(k) <= "9") { k += 1; }
+      text = t.slice(k + 2);
+    } else {
+      text = t.slice(2);
+    }
+    var li = make("li");
+    inline(li, text);
+    list.appendChild(li);
+    i += 1;
+  }
+  host.appendChild(list);
+  return i;
+}
+
+function paraBlock(host, lines, i) {
+  var buf = [];
+  while (i < lines.length) {
+    var t = lines[i].trim();
+    if (!t) { break; }
+    if (t.indexOf(FENCE) === 0) { break; }
+    if (bullet(t) || ordinal(t)) { break; }
+    if (startsTable(lines, i)) { break; }
+    buf.push(lines[i]);
+    i += 1;
+  }
+  var p = make("p", "mp");
+  inline(p, buf.join(NL));
+  host.appendChild(p);
+  return i;
+}
+
+function markdown(text) {
+  var host = make("div", "md");
+  var lines = String(text).split(NL);
+  var i = 0;
+  while (i < lines.length) {
+    var t = lines[i].trim();
+    if (!t) { i += 1; continue; }
+    if (t.indexOf(FENCE) === 0) { i = fenceBlock(host, lines, i); continue; }
+    if (startsTable(lines, i)) { i = tableBlock(host, lines, i); continue; }
+    if (bullet(t)) { i = listBlock(host, lines, i, false); continue; }
+    if (ordinal(t)) { i = listBlock(host, lines, i, true); continue; }
+    i = paraBlock(host, lines, i);
+  }
+  return host;
 }
 
 /* ---------------- timeline ---------------- */
 
-function atBottom() {
-  var t = el("timeline");
-  return t.scrollHeight - t.scrollTop - t.clientHeight < 40;
+function nearBottom(node) {
+  return node.scrollHeight - node.scrollTop - node.clientHeight < 40;
 }
-function appendEv(node) {
-  var t = el("timeline");
-  var stick = atBottom();
+
+function appendEv(lane, node) {
+  var t = lane.node;
+  var visible = !t.hidden;
+  var stick = visible ? nearBottom(t) : lane.stick;
   var blank = t.querySelector(".blankslate");
-  if (blank) { blank.remove(); t.classList.remove("blank"); }
+  if (blank) { t.removeChild(blank); t.classList.remove("blank"); }
   t.appendChild(node);
-  if (stick) { t.scrollTop = t.scrollHeight; }
+  if (visible) {
+    if (stick) { t.scrollTop = t.scrollHeight; }
+  } else {
+    lane.stick = stick;
+    lane.unseen += 1;
+  }
 }
+
 /* a timeline prints the clock when the clock changes, not on every row */
-function withStamp(node) {
+function withStamp(lane, node) {
   var now = stamp(new Date());
-  if (now !== state.lastStamp) {
-    state.lastStamp = now;
+  if (now !== lane.lastStamp) {
+    lane.lastStamp = now;
     node.appendChild(make("span", "ts num", now));
   }
   return node;
 }
 
-function toolEv(ev) {
+function toolEv(lane, ev) {
   var node = make("div", "ev tool wait");
   var line = make("div", "line");
   line.appendChild(make("span", "name", ev.tool || "tool"));
@@ -2142,16 +2909,16 @@ function toolEv(ev) {
   line.appendChild(tag);
   node.appendChild(line);
   if (ev.target) { node.appendChild(make("span", "target", ev.target)); }
-  withStamp(node);
-  if (ev.id) { toolRows[ev.id] = { node: node, tag: tag }; }
+  withStamp(lane, node);
+  if (ev.id) { lane.tools[ev.id] = { node: node, tag: tag }; }
   return node;
 }
 
-function applyOutcome(ev) {
-  var hit = ev.id ? toolRows[ev.id] : null;
+function applyOutcome(lane, ev) {
+  var hit = ev.id ? lane.tools[ev.id] : null;
   if (!hit) {
     var orphan = make("div", "ev oops", (ev.failed ? "outcome failed: " : "outcome ok: ") + (ev.detail || "no matching call"));
-    appendEv(withStamp(orphan));
+    appendEv(lane, withStamp(lane, orphan));
     return;
   }
   hit.node.classList.remove("wait");
@@ -2160,23 +2927,41 @@ function applyOutcome(ev) {
   if (ev.failed && ev.detail) {
     hit.node.appendChild(make("span", "why", ev.detail));
   }
-  if (atBottom()) { el("timeline").scrollTop = el("timeline").scrollHeight; }
+  if (!lane.node.hidden && nearBottom(lane.node)) { lane.node.scrollTop = lane.node.scrollHeight; }
 }
 
-function pushEvent(ev) {
+function clashEv(lane, files) {
+  var node = make("div", "ev clash");
+  withStamp(lane, node);
+  node.appendChild(make("b", null, "collision"));
+  files.forEach(function (f) { node.appendChild(make("span", "f", f)); });
+  node.appendChild(make("span", "sub",
+    "another running chat has written these same files. every chat shares one working tree, so one of you is about to lose work."));
+  return node;
+}
+
+function pushEvent(lane, ev) {
   if (!ev || !ev.kind) { return; }
-  if (ev.kind === "tool") { appendEv(toolEv(ev)); return; }
-  if (ev.kind === "outcome") { applyOutcome(ev); return; }
+  if (ev.kind === "tool") { appendEv(lane, toolEv(lane, ev)); return; }
+  if (ev.kind === "outcome") { applyOutcome(lane, ev); return; }
+  if (ev.kind === "collision") {
+    lane.clash = (ev.files || []).slice(0);
+    appendEv(lane, clashEv(lane, lane.clash));
+    paintChats();
+    return;
+  }
 
   var node;
   if (ev.kind === "text") {
     if (!ev.text || !ev.text.trim()) { return; }
-    node = make("div", "ev say", ev.text.trim());
+    node = make("div", "ev say");
+    node.appendChild(markdown(ev.text.trim()));
   } else if (ev.kind === "start") {
-    node = make("div", "ev meta", "run opened");
+    node = make("div", "ev meta", ev.turn != null ? "turn " + ev.turn + " opened" : "run opened");
     node.appendChild(make("span", "p", ev.prompt || ""));
   } else if (ev.kind === "session") {
-    el("sess").textContent = "session " + String(ev.session || "").slice(0, 8);
+    var c = chatById(lane.id);
+    if (c && ev.session) { c.session = ev.session; paintAim(); }
     return;
   } else if (ev.kind === "result") {
     var parts = [
@@ -2188,23 +2973,35 @@ function pushEvent(ev) {
       (ev.error ? "finished with an error" : "finished clean") + "     " + parts.join("     "));
   } else if (ev.kind === "end") {
     node = make("div", "ev meta", "run closed" + (ev.code ? ", exit " + ev.code : ""));
-  } else if (ev.kind === "error") {
+  } else if (ev.kind === "error" || ev.kind === "raw") {
     node = make("div", "ev oops", ev.text || "unknown error");
   } else {
     return;
   }
-  appendEv(withStamp(node));
+  appendEv(lane, withStamp(lane, node));
 }
 
-function blankTimeline() {
-  var t = el("timeline");
-  t.textContent = "";
-  t.classList.add("blank");
+/* page level notices belong to whatever chat you are looking at. with no chat
+   open there is no timeline, so they fall back to the refusal strip. */
+function pushLocal(ev) {
+  if (state.chat && lanes[state.chat]) { pushEvent(lanes[state.chat], ev); return; }
+  if (ev && ev.text) { noteRefusal(ev.text); }
+}
+
+function noteRefusal(text) {
+  var r = el("refuse");
+  r.textContent = text;
+  r.hidden = false;
+}
+
+function blankInto(node) {
+  node.textContent = "";
+  node.classList.add("blank");
   var b = make("div", "blankslate");
   b.appendChild(make("span", "cap", "no run yet"));
   b.appendChild(make("p", null,
     "Every tool the agent asks for lands here as a pending row, then turns green when it really ran or red when it was refused. The board updates underneath as issues move."));
-  t.appendChild(b);
+  node.appendChild(b);
 }
 
 /* ---------------- stream ---------------- */
@@ -2215,12 +3012,14 @@ function connect() {
     el("linkLamp").className = "lamp on";
     el("linkWord").textContent = "live";
     if (state.loadError) { load(); }
+    loadChats();
   };
   stream.onerror = function () {
     el("linkLamp").className = "lamp bad";
     el("linkWord").textContent = "reconnecting";
   };
   stream.addEventListener("ledger", function () { load(); });
+  stream.addEventListener("chats", function () { loadChats(); });
   stream.addEventListener("agent", function (e) {
     var data;
     try { data = JSON.parse(e.data); } catch (err) { return; }
@@ -2229,32 +3028,36 @@ function connect() {
 }
 
 function handleAgent(data) {
+  var id = data.chat || state.chat;
+  if (!id) { return; }
+  var fresh = !lanes[id];
+  var lane = laneFor(id);
+
   if (data.kind === "start") {
-    state.running = true;
-    state.startedAt = Date.now();
-    toolRows = {};
-    state.lastStamp = "";
-    el("sess").textContent = "";
-    el("track").classList.add("run");
+    lane.running = true;
+    lane.startedAt = Date.now();
+    lane.tools = {};
+    lane.lastStamp = "";
+    lane.clash = null;
     el("refuse").hidden = true;
-    paintAgentLamp();
-    if (timer) { clearInterval(timer); }
-    timer = setInterval(tickClock, 1000);
-    tickClock();
   }
+
   if (data.kind === "batch") {
-    (data.items || []).forEach(pushEvent);
+    (data.items || []).forEach(function (item) { pushEvent(lane, item); });
   } else {
-    pushEvent(data);
+    pushEvent(lane, data);
   }
+
   if (data.kind === "end") {
-    state.running = false;
-    el("track").classList.remove("run");
-    if (timer) { clearInterval(timer); timer = null; }
-    el("clock").textContent = "";
-    paintAgentLamp();
+    lane.running = false;
+    lane.startedAt = 0;
     load();
   }
+
+  /* a chat this page has never seen just spoke, so refetch the roster.
+     it does not become the selected chat: a background chat must not steal the view. */
+  if (fresh || data.kind === "start" || data.kind === "end") { loadChats(); }
+  else { paintChats(); }
 }
 
 /* ---------------- prompt ---------------- */
@@ -2262,20 +3065,25 @@ function handleAgent(data) {
 function submitPrompt() {
   var box = el("prompt");
   var text = box.value.trim();
-  if (!text || state.running || box.disabled) { return; }
+  if (!text || box.disabled) { return; }
   el("refuse").hidden = true;
+  var payload = { prompt: text };
+  if (state.chat) { payload.chat = state.chat; }
   fetch(API + "/run", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ prompt: text })
+    body: JSON.stringify(payload)
   }).then(function (res) {
-    if (res.ok) { box.value = ""; return null; }
+    if (res.ok) { return res.json(); }
     return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+  }).then(function (out) {
+    /* only clear the box once the server has actually taken the prompt */
+    box.value = "";
+    if (out && out.chat) { state.chat = out.chat; }
+    return loadChats();
   }).catch(function (err) {
-    var r = el("refuse");
-    r.textContent = err.message;
-    r.hidden = false;
-    pushEvent({ kind: "error", text: err.message });
+    noteRefusal(err.message);
+    pushLocal({ kind: "error", text: err.message });
   });
 }
 
@@ -2283,6 +3091,7 @@ el("composer").onsubmit = function (e) { e.preventDefault(); submitPrompt(); };
 el("prompt").addEventListener("keydown", function (e) {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
 });
+el("newChat").onclick = function () { openChat(); };
 
 /* ---------------- keyboard ---------------- */
 
@@ -2329,6 +3138,10 @@ document.addEventListener("keydown", function (e) {
     focusSelected();
     return;
   }
+  if (e.key === "[") { e.preventDefault(); stepChat(-1); return; }
+  if (e.key === "]") { e.preventDefault(); stepChat(1); return; }
+  if (e.key === "a") { e.preventDefault(); openChat(); return; }
+  if (e.key === "x") { e.preventDefault(); closeChat(state.chat); return; }
   if (e.key === "/") { e.preventDefault(); el("prompt").focus(); return; }
   if (e.key === "?") { e.preventDefault(); openSheet(el("veil").hidden); return; }
   if (e.key >= "1" && e.key <= "4") {
@@ -2341,8 +3154,8 @@ document.addEventListener("keydown", function (e) {
 el("veilClose").onclick = function () { openSheet(false); };
 el("veil").onclick = function (e) { if (e.target === el("veil")) { openSheet(false); } };
 
-blankTimeline();
 load();
+loadChats();
 connect();
 </script>
 </body>
