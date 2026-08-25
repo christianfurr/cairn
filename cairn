@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""cairn: issues, a repo map, and decisions kept as plain markdown.
+
+docs/DESIGN.md is the specification. Where this file and that document disagree,
+this file is wrong. Python 3 standard library only, by design: the tracker must
+never be the reason a repo's history is unreadable.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+STATUSES = ("open", "in_progress", "closed", "dropped")
+TYPES = ("bug", "feature", "task", "epic", "chore")
+DONE_STATUSES = ("closed", "dropped")
+LIST_FIELDS = ("blocked_by", "files")
+INT_FIELDS = ("priority",)
+DATE_FIELDS = ("created", "closed", "verified_at")
+ISSUE_ORDER = ("id", "title", "status", "priority", "type", "feature", "blocked_by",
+               "files", "acceptance", "assignee", "created", "closed")
+
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ID_RE = re.compile(r"^(?:[Cc][Nn]-)?(\d+)$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+UNSUPPORTED_STARTS = "\"'&*!|>%@`{["
+BANNED_IN_LIST = set("[]\"'")
+
+MAP_BODY = """
+# What this repo is
+Two sentences.
+
+# Entry points
+The files a newcomer opens first, with one line each on why.
+
+# Where things live
+Concern, directory, the closest example file to copy.
+
+# How data moves
+Fetching, mutation, state, validation, error handling. Name real files.
+
+# Commands
+build / typecheck / lint / test / dev, exactly as this repo defines them.
+
+# Gotchas
+Footguns found the hard way. Each one names a file or a command.
+"""
+
+DECISIONS_TEXT = """# Decisions
+
+Append-only, newest last. One dated line per decision a future session would
+otherwise re-litigate. Not a changelog: git already has one.
+"""
+
+
+class CairnError(Exception):
+    """A failure with a message a user can act on."""
+
+
+def today():
+    return date.today().isoformat()
+
+
+def plural(count, noun):
+    return "%d %s" % (count, noun if count == 1 else noun + "s")
+
+
+def git_output(root, *args):
+    """Return stripped stdout, or None when git itself reports failure."""
+    try:
+        done = subprocess.run(("git",) + args, cwd=str(root),
+                              capture_output=True, text=True)
+    except FileNotFoundError:
+        raise CairnError("git: no git executable on PATH; install git and retry")
+    if done.returncode != 0:
+        return None
+    return done.stdout.strip()
+
+
+class Doc:
+    """A frontmatter document that can be written back byte for byte.
+
+    Untouched fields are re-emitted as the exact source line, which is what makes
+    the round trip safe for hand formatting cairn does not model.
+    """
+
+    def __init__(self, path, order, values, raw, body):
+        self.path = path
+        self.order = order
+        self.values = values
+        self.raw = raw
+        self.body = body
+
+    def get(self, key, default=None):
+        value = self.values.get(key, default)
+        return default if value is None else value
+
+    def set(self, key, value):
+        if key not in self.order:
+            self.order.append(key)
+        self.values[key] = value
+        self.raw.pop(key, None)
+
+    def render(self):
+        lines = ["---"]
+        for key in self.order:
+            lines.append(self.raw[key] if key in self.raw
+                         else format_field(key, self.values[key]))
+        lines.append("---")
+        return "\n".join(lines) + "\n" + self.body
+
+
+def format_field(key, value):
+    if value is None or value == [] or value == "":
+        return "%s:" % key
+    if isinstance(value, list):
+        return "%s: [%s]" % (key, ", ".join(value))
+    return "%s: %s" % (key, value)
+
+
+def parse_value(key, text, path, lineno):
+    where = "read %s line %d" % (path, lineno)
+    if key in LIST_FIELDS:
+        return parse_list(text, where)
+    if text == "":
+        return None
+    if text[0] in UNSUPPORTED_STARTS:
+        raise CairnError("%s: value %r uses YAML syntax cairn cannot round-trip; "
+                         "write a plain one-line value" % (where, text))
+    if key in INT_FIELDS:
+        if not text.lstrip("-").isdigit():
+            raise CairnError("%s: %s must be an integer, got %r" % (where, key, text))
+        return int(text)
+    if key in DATE_FIELDS and not DATE_RE.match(text):
+        raise CairnError("%s: %s must be YYYY-MM-DD, got %r" % (where, key, text))
+    return text
+
+
+def parse_list(text, where):
+    if text == "":
+        return []
+    if not (text.startswith("[") and text.endswith("]")):
+        raise CairnError("%s: list value %r must be written as [A, B]" % (where, text))
+    items = [part.strip() for part in text[1:-1].split(",") if part.strip()]
+    for item in items:
+        if BANNED_IN_LIST.intersection(item):
+            raise CairnError("%s: list item %r contains a bracket or quote; "
+                             "use bare ids and paths" % (where, item))
+    return items
+
+
+def parse_document(path):
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise CairnError("read %s: file is not valid UTF-8; re-save it as UTF-8" % path)
+    if "\r" in text:
+        raise CairnError("read %s: file has CRLF line endings; convert it to LF "
+                         "so writes stay byte identical" % path)
+    if not text.startswith("---\n"):
+        raise CairnError("read %s: no frontmatter; the file must start with a line "
+                         "containing only ---" % path)
+    lines = text[4:].split("\n")
+    if "---" not in lines:
+        raise CairnError("read %s: frontmatter is never closed; add a line containing "
+                         "only --- after the fields" % path)
+    end = lines.index("---")
+    order, values, raw = [], {}, {}
+    for offset, line in enumerate(lines[:end]):
+        key, value = parse_field(line, offset + 2, path)
+        if key in raw:
+            raise CairnError("read %s line %d: duplicate field %r; keep one copy"
+                             % (path, offset + 2, key))
+        order.append(key)
+        values[key] = value
+        raw[key] = line
+    return Doc(path, order, values, raw, "\n".join(lines[end + 1:]))
+
+
+def parse_field(line, lineno, path):
+    where = "read %s line %d" % (path, lineno)
+    if not line.strip():
+        raise CairnError("%s: blank line inside frontmatter; delete it" % where)
+    key, sep, rest = line.partition(":")
+    if not sep or not KEY_RE.match(key):
+        raise CairnError("%s: %r is not a 'key: value' field; nested and multi-line "
+                         "values are not supported" % (where, line))
+    return key, parse_value(key, rest.strip(), path, lineno)
+
+
+def write_atomic(path, text):
+    handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=".cairn-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def save(doc):
+    write_atomic(doc.path, doc.render())
+
+
+def find_root():
+    start = Path.cwd().resolve()
+    for candidate in (start,) + tuple(start.parents):
+        if (candidate / ".cairn").is_dir():
+            return candidate
+    raise CairnError("no .cairn directory in %s or any parent; run cairn init in the "
+                     "repo root" % start)
+
+
+def issues_dir(root):
+    path = root / ".cairn" / "issues"
+    if not path.is_dir():
+        raise CairnError("read %s: directory is missing; run cairn init" % path)
+    return path
+
+
+def load_issues(root):
+    docs = []
+    for path in sorted(issues_dir(root).glob("*.md")):
+        doc = parse_document(path)
+        if doc.values.get("id") is None:
+            raise CairnError("read %s: no id field; every issue needs one matching its "
+                             "filename prefix" % path)
+        docs.append(doc)
+    return docs
+
+
+def build_index(docs):
+    index = {}
+    for doc in docs:
+        key = doc.get("id")
+        if key in index:
+            raise CairnError("read %s: id %s is already used by %s; renumber one of them"
+                             % (doc.path, key, index[key].path))
+        index[key] = doc
+    return index
+
+
+def to_id(token):
+    match = ID_RE.match(token.strip())
+    return "CN-%03d" % int(match.group(1)) if match else None
+
+
+def id_or_fail(token, operation):
+    key = to_id(token)
+    if key is None:
+        raise CairnError("%s: %r is not an issue id; pass CN-014 or 14"
+                         % (operation, token))
+    return key
+
+
+def resolve(index, token, operation):
+    key = id_or_fail(token, operation)
+    if key not in index:
+        raise CairnError("%s %s: no such issue; run cairn ls to see the ids that exist"
+                         % (operation, key))
+    return index[key]
+
+
+def lookup(index, token):
+    if token in index:
+        return index[token]
+    key = to_id(token)
+    return index.get(key) if key else None
+
+
+def open_blockers(doc, index):
+    """Blocker ids that resolve to work still in flight. Dangling ids never block."""
+    live = []
+    for token in doc.get("blocked_by", []):
+        blocker = lookup(index, token)
+        if blocker is not None and blocker.get("status") not in DONE_STATUSES:
+            live.append(token)
+    return live
+
+
+def is_blocked(doc, index):
+    return doc.get("status") == "open" and bool(open_blockers(doc, index))
+
+
+def reverse_index(index):
+    """id -> ids that list it in blocked_by. Never stored, always derived."""
+    blocks = {}
+    for doc in index.values():
+        for token in doc.get("blocked_by", []):
+            blocker = lookup(index, token)
+            if blocker is not None:
+                blocks.setdefault(blocker.get("id"), set()).add(doc.get("id"))
+    return blocks
+
+
+def find_cycles(index):
+    active = {key: doc for key, doc in index.items()
+              if doc.get("status") not in DONE_STATUSES}
+    seen, path, cycles = {}, [], []
+
+    def visit(key):
+        seen[key] = "open"
+        path.append(key)
+        for token in active[key].get("blocked_by", []):
+            blocker = lookup(active, token)
+            nxt = blocker.get("id") if blocker else None
+            if nxt is None:
+                continue
+            if seen.get(nxt) == "open":
+                cycles.append(path[path.index(nxt):] + [nxt])
+            elif nxt not in seen:
+                visit(nxt)
+        path.pop()
+        seen[key] = "done"
+
+    for key in sorted(active):
+        if key not in seen:
+            visit(key)
+    return cycles
+
+
+def print_issues(docs, index, empty):
+    for doc in docs:
+        print(issue_line(doc, index))
+    if not docs:
+        print(empty)
+
+
+def issue_line(doc, index):
+    mark = "blocked" if is_blocked(doc, index) else doc.get("status", "")
+    return "%-7s %-11s P%-2s %-8s %s" % (doc.get("id"), mark, doc.get("priority", "?"),
+                                         doc.get("type", ""), doc.get("title", ""))
+
+
+def sort_key(doc):
+    return (doc.get("priority", 9), doc.get("id", ""))
+
+
+def issue_payload(doc, root, index, blocks):
+    payload = dict(doc.values)
+    payload["path"] = str(doc.path.relative_to(root))
+    payload["blocked"] = is_blocked(doc, index)
+    payload["blocks"] = sorted(blocks.get(doc.get("id"), ()))
+    return payload
+
+
+def slugify(title):
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return slug[:40].strip("-") or "issue"
+
+
+def next_id(directory):
+    numbers = [int(match.group(1)) for match in
+               (re.match(r"CN-(\d+)", path.name) for path in directory.glob("CN-*.md"))
+               if match]
+    return "CN-%03d" % (max(numbers, default=0) + 1)
+
+
+def split_csv(text):
+    return [part.strip() for part in text.split(",") if part.strip()] if text else []
+
+
+def cmd_init(args):
+    root = Path.cwd().resolve()
+    wrote = False
+    for directory in (root / ".cairn", root / ".cairn" / "issues",
+                      root / ".cairn" / "features"):
+        directory.mkdir(exist_ok=True)
+    sha = git_output(root, "rev-parse", "--short", "HEAD") or ""
+    stamp = "\n".join((format_field("verified_at_sha", sha),
+                       format_field("verified_at", today() if sha else "")))
+    map_text = "---\n%s\n---\n%s" % (stamp, MAP_BODY)
+    for path, text in ((root / ".cairn" / "MAP.md", map_text),
+                       (root / ".cairn" / "DECISIONS.md", DECISIONS_TEXT)):
+        if path.exists():
+            print("kept    %s" % path.relative_to(root))
+            continue
+        write_atomic(path, text)
+        wrote = True
+        print("created %s" % path.relative_to(root))
+    if wrote and not sha:
+        print("note: MAP.md has no verified_at_sha because git has no HEAD commit here; "
+              "run cairn map --stamp after the first commit")
+    return 0
+
+
+def cmd_new(args):
+    root = find_root()
+    directory = issues_dir(root)
+    key = next_id(directory)
+    values = {
+        "id": key, "title": args.title, "status": "open", "priority": args.priority,
+        "type": args.type, "feature": args.feature,
+        "blocked_by": [id_or_fail(token, "new --blocked-by")
+                       for token in split_csv(args.blocked_by)],
+        "files": split_csv(args.files), "acceptance": args.acceptance,
+        "assignee": None, "created": today(), "closed": None,
+    }
+    body = "\n%s\n" % args.body.strip() if args.body else "\n"
+    doc = Doc(directory / ("%s-%s.md" % (key, slugify(args.title))),
+              list(ISSUE_ORDER), values, {}, body)
+    save(doc)
+    print("%s %s" % (key, doc.path.relative_to(root)))
+    return 0
+
+
+def cmd_ls(args):
+    root = find_root()
+    docs = load_issues(root)
+    index = build_index(docs)
+    wanted = {"status": args.status, "type": args.type, "feature": args.feature}
+    kept = sorted((doc for doc in docs
+                   if all(doc.get(field) == value
+                          for field, value in wanted.items() if value is not None)),
+                  key=sort_key)
+    if args.json:
+        blocks = reverse_index(index)
+        print(json.dumps([issue_payload(doc, root, index, blocks) for doc in kept],
+                         indent=2, sort_keys=True))
+        return 0
+    print_issues(kept, index, "no issues match")
+    return 0
+
+
+def cmd_show(args):
+    root = find_root()
+    index = build_index(load_issues(root))
+    doc = resolve(index, args.id, "show")
+    blocks = reverse_index(index)
+    if args.json:
+        print(json.dumps(issue_payload(doc, root, index, blocks), indent=2, sort_keys=True))
+        return 0
+    sys.stdout.write(doc.render())
+    print("\nderived: blocked=%s blocking=%s" % (
+        ", ".join(open_blockers(doc, index)) or "no",
+        ", ".join(sorted(blocks.get(doc.get("id"), ()))) or "nothing"))
+    return 0
+
+
+def cmd_start(args):
+    root = find_root()
+    doc = resolve(build_index(load_issues(root)), args.id, "start")
+    name = git_output(root, "config", "user.name")
+    if not name:
+        raise CairnError("start %s: git config user.name is unset; set it with "
+                         "git config user.name 'Your Name'" % doc.get("id"))
+    doc.set("status", "in_progress")
+    doc.set("assignee", name)
+    save(doc)
+    print("%s in_progress, assignee %s" % (doc.get("id"), name))
+    return 0
+
+
+def cmd_close(args):
+    root = find_root()
+    doc = resolve(build_index(load_issues(root)), args.id, "close")
+    doc.set("status", "closed")
+    doc.set("closed", today())
+    save(doc)
+    print("%s closed %s" % (doc.get("id"), doc.get("closed")))
+    return 0
+
+
+def cmd_reopen(args):
+    root = find_root()
+    doc = resolve(build_index(load_issues(root)), args.id, "reopen")
+    doc.set("status", "open")
+    doc.set("closed", None)
+    save(doc)
+    print("%s open" % doc.get("id"))
+    return 0
+
+
+def cmd_dep(args):
+    root = find_root()
+    index = build_index(load_issues(root))
+    doc = resolve(index, args.id, "dep")
+    blocker = resolve(index, args.on, "dep --on")
+    key = blocker.get("id")
+    if key == doc.get("id"):
+        raise CairnError("dep %s --on %s: an issue cannot block itself; name a "
+                         "different blocker" % (args.id, args.on))
+    current = list(doc.get("blocked_by", []))
+    kept = [token for token in current if lookup(index, token) is not blocker]
+    already_listed = kept != current
+    if args.remove:
+        if not already_listed:
+            raise CairnError("dep %s --remove --on %s: %s is not in blocked_by; run "
+                             "cairn show %s" % (args.id, args.on, key, doc.get("id")))
+        doc.set("blocked_by", kept)
+    elif already_listed:
+        print("%s already blocked_by %s" % (doc.get("id"), key))
+        return 0
+    else:
+        doc.set("blocked_by", current + [key])
+    save(doc)
+    print("%s blocked_by %s" % (doc.get("id"), ", ".join(doc.get("blocked_by", [])) or "nothing"))
+    return 0
+
+
+def cmd_tree(args):
+    root = find_root()
+    index = build_index(load_issues(root))
+    children = reverse_index(index)
+    lines, shown = [], set()
+
+    def walk(key, depth, path):
+        doc = index[key]
+        repeat = key in path
+        lines.append("%s%-7s %-11s %s%s" % ("  " * depth, key, doc.get("status", ""),
+                                            doc.get("title", ""),
+                                            "  (cycle)" if repeat else ""))
+        shown.add(key)
+        if repeat:
+            return
+        for child in sorted(children.get(key, ())):
+            walk(child, depth + 1, path + (key,))
+
+    if args.id:
+        walk(resolve(index, args.id, "tree").get("id"), 0, ())
+    else:
+        for key in sorted(index):
+            if all(lookup(index, token) is None
+                   for token in index[key].get("blocked_by", [])):
+                walk(key, 0, ())
+        for key in sorted(index):
+            if key not in shown:
+                walk(key, 0, ())
+    print("\n".join(lines) if lines else "no issues to show")
+    return 0
+
+
+def cmd_cycle(args):
+    index = build_index(load_issues(find_root()))
+    cycles = find_cycles(index)
+    for chain in cycles:
+        print(" -> ".join(chain))
+    if not cycles:
+        print("no cycles among open work")
+        return 0
+    return 1
+
+
+def append_note(body, text):
+    bullet = "- %s %s" % (today(), text)
+    lines = body.split("\n")
+    heads = [i for i, line in enumerate(lines) if line.strip() == "## Notes"]
+    if not heads:
+        return open_notes(body, bullet)
+    start = heads[0]
+    end = section_end(lines, start)
+    insert = [bullet] if end > start + 1 else ["", bullet]
+    return "\n".join(lines[:end] + insert + lines[end:])
+
+
+def open_notes(body, bullet):
+    """A body of only whitespace still keeps the blank line the fence needs."""
+    base = body.rstrip("\n")
+    prefix = [base, ""] if base else [""]
+    return "\n".join(prefix + ["## Notes", "", bullet, ""])
+
+
+def section_end(lines, start):
+    """Index of the line the next bullet takes, blank tail ignored."""
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("#")), len(lines))
+    while end > start + 1 and lines[end - 1].strip() == "":
+        end -= 1
+    return end
+
+
+def cmd_note(args):
+    root = find_root()
+    doc = resolve(build_index(load_issues(root)), args.id, "note")
+    doc.body = append_note(doc.body, args.text.strip())
+    save(doc)
+    print("%s note added" % doc.get("id"))
+    return 0
+
+
+def cmd_ready(args):
+    root = find_root()
+    index = build_index(load_issues(root))
+    docs = sorted((doc for doc in index.values()
+                   if doc.get("status") == "open" and not open_blockers(doc, index)),
+                  key=sort_key)
+    print_issues(docs, index, "nothing ready")
+    return 0
+
+
+def cmd_blocked(args):
+    root = find_root()
+    index = build_index(load_issues(root))
+    docs = sorted((doc for doc in index.values() if is_blocked(doc, index)), key=sort_key)
+    for doc in docs:
+        print("%-7s P%-2s %-40s waiting on %s" % (
+            doc.get("id"), doc.get("priority", "?"), doc.get("title", "")[:40],
+            ", ".join(open_blockers(doc, index))))
+    if not docs:
+        print("nothing blocked")
+    return 0
+
+
+def map_path(root):
+    path = root / ".cairn" / "MAP.md"
+    if not path.is_file():
+        raise CairnError("read %s: file is missing; run cairn init" % path)
+    return path
+
+
+def cmd_map(args):
+    root = find_root()
+    path = map_path(root)
+    if not args.stamp:
+        sys.stdout.write(path.read_text(encoding="utf-8"))
+        return 0
+    sha = git_output(root, "rev-parse", "--short", "HEAD")
+    if not sha:
+        raise CairnError("map --stamp: git rev-parse HEAD failed in %s; commit at "
+                         "least once before stamping the map" % root)
+    doc = parse_document(path)
+    doc.set("verified_at_sha", sha)
+    doc.set("verified_at", today())
+    save(doc)
+    print("MAP.md verified at %s on %s" % (sha, doc.get("verified_at")))
+    return 0
+
+
+def map_freshness(root):
+    doc = parse_document(map_path(root))
+    sha = doc.get("verified_at_sha")
+    if not sha:
+        return "map: no verified_at_sha; run cairn map --stamp", True
+    distance = git_output(root, "rev-list", "--count", "%s..HEAD" % sha)
+    if distance is None:
+        return ("map: verified_at_sha %s is not a commit in this repo; run cairn map "
+                "--stamp" % sha), True
+    return "map: %s behind HEAD since %s" % (plural(int(distance), "commit"), sha), False
+
+
+def issue_problems(doc, index):
+    """Every integrity rule that one issue can break on its own."""
+    key = doc.get("id")
+    problems = []
+    if not doc.path.name.startswith(key + "-") and doc.path.stem != key:
+        problems.append("id mismatch: %s declares id %s; rename the file to %s-*.md"
+                        % (doc.path.name, key, key))
+    if doc.get("status") == "open" and not doc.get("acceptance"):
+        problems.append("no acceptance: %s is open; add one testable sentence" % key)
+    for token in doc.get("blocked_by", []):
+        if lookup(index, token) is None:
+            problems.append("dangling blocked_by: %s points at %s which does not "
+                            "exist; create it or drop the reference" % (key, token))
+    return problems
+
+
+def cmd_check(args):
+    root = find_root()
+    docs = load_issues(root)
+    index = build_index(docs)
+    problems = []
+    for doc in docs:
+        problems.extend(issue_problems(doc, index))
+    for chain in find_cycles(index):
+        problems.append("cycle: %s; break one edge with cairn dep --remove"
+                        % " -> ".join(chain))
+    note, stale = map_freshness(root)
+    print(note)
+    for line in problems:
+        print(line)
+    print("check: %s in %s" % (plural(len(problems), "problem"),
+                               plural(len(docs), "issue")))
+    return 1 if problems or stale else 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="cairn", description="Issues, a repo map, and decisions as plain markdown.")
+    subs = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    def sub(name, text, handler):
+        item = subs.add_parser(name, help=text, description=text)
+        item.set_defaults(handler=handler)
+        return item
+
+    sub("init", "Create .cairn with MAP.md and DECISIONS.md in this directory.", cmd_init)
+
+    new = sub("new", "Create an issue with the next CN id.", cmd_new)
+    new.add_argument("title", help="one imperative line, under 80 characters")
+    new.add_argument("--type", choices=TYPES, default="task")
+    new.add_argument("--priority", type=int, choices=range(5), default=2,
+                     help="0 highest, 4 lowest")
+    new.add_argument("--acceptance", default=None, help="one testable sentence")
+    new.add_argument("--feature", default=None, help="directory name under features/")
+    new.add_argument("--blocked-by", dest="blocked_by", default=None,
+                     help="comma separated issue ids")
+    new.add_argument("--files", default=None, help="comma separated repo-relative paths")
+    new.add_argument("--body", default=None, help="context for the next agent")
+
+    listing = sub("ls", "List issues in priority order, lowest number first.", cmd_ls)
+    listing.add_argument("--status", choices=STATUSES)
+    listing.add_argument("--type", choices=TYPES)
+    listing.add_argument("--feature")
+    listing.add_argument("--json", action="store_true")
+
+    show = sub("show", "Print one issue plus its derived edges.", cmd_show)
+    show.add_argument("id")
+    show.add_argument("--json", action="store_true")
+
+    sub("start", "Set status in_progress and claim the issue.", cmd_start).add_argument("id")
+    sub("close", "Set status closed and stamp today's date.", cmd_close).add_argument("id")
+    sub("reopen", "Set status open and clear the closed date.", cmd_reopen).add_argument("id")
+
+    dep = sub("dep", "Add or remove a blocked_by edge.", cmd_dep)
+    dep.add_argument("id", help="the issue that is blocked")
+    dep.add_argument("--on", required=True, help="the issue it waits for")
+    dep.add_argument("--remove", action="store_true", help="delete the edge instead")
+
+    tree = sub("tree", "Show the dependency forest, derived in memory.", cmd_tree)
+    tree.add_argument("id", nargs="?", help="root the tree at this issue")
+
+    sub("cycle", "Report dependency cycles among work that is not done.", cmd_cycle)
+
+    note = sub("note", "Append a dated bullet under ## Notes.", cmd_note)
+    note.add_argument("id")
+    note.add_argument("text")
+
+    sub("ready", "List open issues with no unfinished blocker.", cmd_ready)
+    sub("blocked", "List open issues waiting on unfinished blockers.", cmd_blocked)
+
+    repo_map = sub("map", "Print MAP.md, or re-stamp its freshness fields.", cmd_map)
+    repo_map.add_argument("--stamp", action="store_true",
+                          help="rewrite verified_at_sha and verified_at, body untouched")
+
+    sub("check", "Report dangling ids, cycles, missing acceptance, id mismatches, "
+                 "and map staleness.", cmd_check)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        return args.handler(args)
+    except CairnError as error:
+        print("cairn: %s" % error, file=sys.stderr)
+        return 1
+    except OSError as error:
+        print("cairn %s: %s; check the path and its permissions"
+              % (args.command, error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
