@@ -668,7 +668,27 @@ def map_freshness(root):
     if distance is None:
         return ("map: verified_at_sha %s is not a commit in this repo; run cairn map "
                 "--stamp" % sha), True
-    return "map: %s behind HEAD since %s" % (plural(int(distance), "commit"), sha), False
+    moved = structure_changed(root, sha)
+    behind = "map: %s behind HEAD since %s" % (plural(int(distance), "commit"), sha)
+    if moved:
+        return ("%s, and %s appeared or disappeared since; run cairn map --stamp"
+                % (behind, plural(len(moved), "file"))), True
+    return behind, False
+
+
+def structure_changed(root, sha):
+    """Files added or deleted since the stamp, which is what invalidates a map.
+
+    Distance alone is the wrong signal. A map can stay accurate across many
+    commits that only edited file contents, and flagging every one of those
+    trains people to ignore the warning. What breaks a navigation map is a file
+    appearing or disappearing.
+    """
+    listing = git_output(root, "diff", "--name-status", "--diff-filter=AD",
+                         "%s..HEAD" % sha)
+    if not listing:
+        return []
+    return [line.split("\t", 1)[-1] for line in listing.splitlines() if line.strip()]
 
 
 def issue_problems(doc, index):
