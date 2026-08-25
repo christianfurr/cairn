@@ -3,6 +3,7 @@ import { Hero } from "./sections/hero";
 import { Install } from "./sections/install";
 import { SiteFooter } from "./sections/site-footer";
 import { SiteHeader } from "./sections/site-header";
+import { TheDashboard } from "./sections/the-dashboard";
 import { TheProblem } from "./sections/the-problem";
 import { ThePromise } from "./sections/the-promise";
 import { WhatACairnIs } from "./sections/what-a-cairn-is";
@@ -31,6 +32,7 @@ export default function Page() {
             <WhatItStores />
             <ThePromise />
             <Install />
+            <TheDashboard />
             <WhatsNotBuilt />
           </main>
 

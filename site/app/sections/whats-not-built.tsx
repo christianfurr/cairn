@@ -12,11 +12,6 @@ type Item = {
 
 const ITEMS: Item[] = [
   {
-    title: "A local dashboard",
-    tag: "planned",
-    body: "A page you run on your own machine that reads .cairn directly: the issue graph, the map, every PRD and review, and a prompt box that hands work to an agent so you can watch the PRD get written and the issues close as it goes. Nothing here needs a server or an account, because the data is already files on disk. This is the next real piece of work.",
-  },
-  {
     title: "A test suite for the CLI",
     tag: "CN-004",
     body: "The CLI writes to your data, so this is the highest-value follow-up rather than a nicety. Round-trip byte identity is the case that matters most, because a parser that silently reformats a file it misread is worse than one that refuses to open it.",
