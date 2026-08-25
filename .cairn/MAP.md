@@ -1,6 +1,6 @@
 ---
-verified_at_sha: 2d59403
-verified_at: 2026-08-24
+verified_at_sha: ac69526
+verified_at: 2026-08-25
 ---
 
 # What this repo is
