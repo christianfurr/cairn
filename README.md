@@ -103,12 +103,39 @@ cairn ready                    open issues with no unfinished blocker
 cairn blocked                  open issues waiting on something
 cairn map [--stamp]            print the map, or re-stamp its freshness fields
 cairn check                    dangling ids, cycles, missing acceptance, map staleness
+cairn serve                    open the ledger in a browser and run work from it
 ```
 
 Python 3, standard library only. One file, no dependencies, no database, no daemon, no cache.
 
 Planning is not a command. It is an agent workflow, described in `skills/cairn/references/planner.md`,
 whose output is written with `cairn new` and `cairn dep`.
+
+## The dashboard
+
+```bash
+cairn serve --open
+```
+
+One page on localhost, served by the same file. The board reads `.cairn/` directly, so nothing is
+duplicated and nothing can drift. Clicking a status writes through the same path the CLI uses, and
+the resulting file is byte for byte what `cairn close` would have written.
+
+The prompt box hands work to the `claude` binary you already have, streams its tool calls as they
+happen, and updates the board as issues move. There is no server process left running afterward, no
+account, and no new dependency: it binds to loopback and stops when you close it.
+
+`--allow` decides what a run may do without you.
+
+| Mode | What a run can do |
+|---|---|
+| `ask` | Nothing that needs approval. A headless session cannot prompt, so edits are denied. |
+| `edits` (default) | Write files. Shell commands still need approval and are denied. |
+| `all` | Everything, no gates. |
+
+Worth knowing before you use the prompt box: a run costs real money, roughly thirty cents for
+something trivial, and the page shows the cost when it finishes. With `claude` absent the board
+still reads and writes, and the prompt box says why it is disabled.
 
 ## Cairn tracks itself
 
