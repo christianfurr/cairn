@@ -428,6 +428,10 @@ def cmd_init(args):
 
 def cmd_new(args):
     root = find_root()
+    if not (args.acceptance or "").strip():
+        raise CairnError("new: no --acceptance; an issue nobody can verify is not an "
+                         "issue, so give one testable sentence saying what will be true "
+                         "when it is done")
     directory = issues_dir(root)
     key = next_id(directory)
     values = {
@@ -503,6 +507,16 @@ def cmd_close(args):
     doc.set("closed", today())
     save(doc)
     print("%s closed %s" % (doc.get("id"), doc.get("closed")))
+    return 0
+
+
+def cmd_drop(args):
+    root = find_root()
+    doc = resolve(build_index(load_issues(root)), args.id, "drop")
+    doc.set("status", "dropped")
+    doc.set("closed", today())
+    save(doc)
+    print("%s dropped %s" % (doc.get("id"), doc.get("closed")))
     return 0
 
 
@@ -1494,6 +1508,8 @@ def build_parser():
 
     sub("start", "Set status in_progress and claim the issue.", cmd_start).add_argument("id")
     sub("close", "Set status closed and stamp today's date.", cmd_close).add_argument("id")
+    sub("drop", "Set status dropped, for work abandoned rather than finished.",
+        cmd_drop).add_argument("id")
     sub("reopen", "Set status open and clear the closed date.", cmd_reopen).add_argument("id")
 
     dep = sub("dep", "Add or remove a blocked_by edge.", cmd_dep)
