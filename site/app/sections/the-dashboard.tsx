@@ -75,17 +75,17 @@ export function TheDashboard() {
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src="/dashboard.png"
-            alt="The cairn dashboard. A board on the left groups issues into Ready and Closed lanes, each card showing its id, title, priority and what it waits on. A panel on the right shows one issue's fields and body with buttons to change its status. A pill along the top warns that the repo map is four commits behind and that four files have appeared or disappeared since it was last stamped."
+            alt="The cairn dashboard, dark. A ribbon across the top counts one ready issue, none in progress, none blocked and twenty closed. Below it the single ready issue sits in a raised card while the twenty finished ones stay collapsed behind their count. A rail down the right side lists two chats, then a timeline of one agent run: a Read that ran, a cairn close that ran, a git push that failed with the reason it needed approval, a table of the resulting issue record, and an edit still pending."
             width={1440}
             height={920}
             className="block h-auto w-full min-w-[52rem] max-w-none"
           />
         </div>
         <figcaption className="mt-4 max-w-[58ch] text-note text-granite-600">
-          Cairn showing its own ledger. The warning along the top is the map
-          freshness rule doing its job: files have appeared or disappeared since
-          the map was last verified, so it says so rather than letting you trust
-          a stale map.
+          Cairn showing its own ledger, with one agent run in the rail. Every
+          tool call carries what happened to it: green ran, red refused with the
+          reason, hollow still pending. The run asked to push and was told no,
+          and the page says so instead of implying the work is done.
         </figcaption>
       </figure>
 
