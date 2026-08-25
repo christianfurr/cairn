@@ -14,3 +14,7 @@ closed:
 ---
 
 ThreadingHTTPServer, not HTTPServer. A streaming SSE response on a single-threaded server blocks every other request.
+
+## Notes
+
+- 2026-08-25 Touched by the live update test.

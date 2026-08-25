@@ -9,11 +9,16 @@ never be the reason a repo's history is unreadable.
 import argparse
 import json
 import os
+import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import webbrowser
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 STATUSES = ("open", "in_progress", "closed", "dropped")
@@ -248,9 +253,16 @@ def issues_dir(root):
     return path
 
 
+ISSUE_FILE_RE = re.compile(r"^CN-\d+(-|\.md$)")
+
+
 def load_issues(root):
     docs = []
     for path in sorted(issues_dir(root).glob("*.md")):
+        # A note or a README dropped in this directory is not an issue, and it
+        # must not take every read command down with it.
+        if not ISSUE_FILE_RE.match(path.name):
+            continue
         doc = parse_document(path)
         if doc.values.get("id") is None:
             raise CairnError("read %s: no id field; every issue needs one matching its "
@@ -731,6 +743,710 @@ def cmd_check(args):
     return 1 if problems else 0
 
 
+# ---------------------------------------------------------------------------
+# serve: the ledger in a browser, plus a prompt box that runs an agent.
+# Standard library only, like everything else here.
+# ---------------------------------------------------------------------------
+
+POLL_SECONDS = 0.6
+AGENT_BINARY = "claude"
+
+
+class Broadcaster:
+    """Fan one event out to every open page. A dropped client leaves no trace."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clients = []
+
+    def subscribe(self):
+        channel = queue.Queue(maxsize=256)
+        with self._lock:
+            self._clients.append(channel)
+        return channel
+
+    def unsubscribe(self, channel):
+        with self._lock:
+            if channel in self._clients:
+                self._clients.remove(channel)
+
+    def publish(self, kind, data):
+        message = "event: %s\ndata: %s\n\n" % (kind, json.dumps(data))
+        with self._lock:
+            targets = list(self._clients)
+        for channel in targets:
+            try:
+                channel.put_nowait(message)
+            except queue.Full:
+                # A page that cannot keep up gets dropped rather than stalling
+                # the writer. It reconnects and reloads the ledger on its own.
+                self.unsubscribe(channel)
+
+
+def ledger_fingerprint(root):
+    """Modification times for everything under .cairn, as one comparable value.
+
+    One detection path for every writer. A file the agent wrote, a file the CLI
+    wrote, and a file edited by hand all reach the page the same way, so the
+    three cannot drift.
+    """
+    marks = []
+    for base, _, names in os.walk(root / ".cairn"):
+        for name in names:
+            if name.endswith(".md"):
+                path = os.path.join(base, name)
+                try:
+                    marks.append((path, os.stat(path).st_mtime_ns))
+                except OSError:
+                    continue
+    return sorted(marks)
+
+
+def watch_ledger(root, bus, stop):
+    previous = ledger_fingerprint(root)
+    while not stop.wait(POLL_SECONDS):
+        current = ledger_fingerprint(root)
+        if current != previous:
+            previous = current
+            bus.publish("ledger", {"reason": "changed"})
+
+
+def read_ledger(root, allow="edits"):
+    docs = load_issues(root)
+    index = build_index(docs)
+    blocks = reverse_index(index)
+    issues = []
+    for doc in sorted(docs, key=sort_key):
+        payload = issue_payload(doc, root, index, blocks)
+        # The page shows the body; issue_payload carries frontmatter only, and it
+        # stays that way so the CLI's --json output does not grow a prose field.
+        payload["body"] = doc.body
+        issues.append(payload)
+    note, stale = map_freshness(root)
+    return {"issues": issues, "repo": root.name, "allow": allow,
+            "map": {"note": note, "stale": stale},
+            "cycles": [" -> ".join(chain) for chain in find_cycles(index)],
+            "agent": agent_availability()}
+
+
+def agent_availability():
+    path = shutil.which(AGENT_BINARY)
+    if path:
+        return {"available": True, "path": path}
+    return {"available": False, "reason":
+            "%s is not on PATH, so the board reads and writes but cannot run work."
+            % AGENT_BINARY}
+
+
+def apply_change(root, issue_id, field, value):
+    """Write one field through the CLI's own save path.
+
+    A browser edit and a hand edit must produce identical bytes, which is only
+    true while this goes through `save` rather than writing its own frontmatter.
+    """
+    index = build_index(load_issues(root))
+    doc = resolve(index, issue_id, "serve")
+    if field != "status":
+        raise CairnError(
+            "serve: %s is not editable from the page; edit the file directly" % field)
+    if value not in STATUSES:
+        raise CairnError(
+            "serve: %r is not a status; expected one of %s"
+            % (value, ", ".join(STATUSES)))
+    # doc.set, never doc.values. Assigning to values leaves the original source
+    # line in doc.raw, and render prefers raw, so the write silently does nothing.
+    doc.set("status", value)
+    doc.set("closed", today() if value == "closed" else "")
+    save(doc)
+    return doc.get("id")
+
+
+PERMISSION_MODES = {"ask": None, "edits": "acceptEdits", "all": "bypassPermissions"}
+
+
+def run_agent(root, prompt, bus, state, allow="edits"):
+    """Spawn the agent and relay its stream. One run at a time, on purpose."""
+    command = [AGENT_BINARY, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+    mode = PERMISSION_MODES.get(allow)
+    if mode:
+        command += ["--permission-mode", mode]
+    bus.publish("agent", {"kind": "start", "prompt": prompt})
+    try:
+        process = subprocess.Popen(
+            command, cwd=str(root), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1)
+    except OSError as error:
+        state["running"] = False
+        bus.publish("agent", {"kind": "error", "text": str(error)})
+        return
+
+    state["process"] = process
+    for line in process.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            bus.publish("agent", {"kind": "raw", "text": line[:400]})
+            continue
+        rendered = render_event(event)
+        if rendered is not None:
+            bus.publish("agent", rendered)
+
+    stderr = (process.stderr.read() or "").strip()
+    process.wait()
+    state["running"] = False
+    state["process"] = None
+    if process.returncode != 0:
+        bus.publish("agent", {"kind": "error",
+                              "text": stderr[:600] or "exit %s" % process.returncode})
+    bus.publish("agent", {"kind": "end", "code": process.returncode})
+
+
+def render_event(event):
+    """Turn one stream-json event into something worth showing a person.
+
+    Hook chatter is dropped. Tool calls are named with their target rather than
+    dumped as payloads, which is how claudecord keeps its live feed readable.
+    """
+    kind = event.get("type")
+    if kind == "system":
+        if event.get("subtype") == "init":
+            return {"kind": "session", "session": event.get("session_id", "")}
+        return None
+    if kind == "assistant":
+        parts = []
+        for block in event.get("message", {}).get("content", []):
+            if block.get("type") == "text" and block.get("text", "").strip():
+                parts.append({"kind": "text", "text": block["text"]})
+            elif block.get("type") == "tool_use":
+                parts.append({"kind": "tool", "tool": block.get("name", "tool"),
+                              "target": tool_target(block.get("name"), block.get("input", {}))})
+        if not parts:
+            return None
+        return {"kind": "batch", "items": parts}
+    if kind == "result" or "total_cost_usd" in event:
+        return {"kind": "result",
+                "turns": event.get("num_turns"),
+                "ms": event.get("duration_api_ms"),
+                "cost": event.get("total_cost_usd"),
+                "error": bool(event.get("is_error"))}
+    return None
+
+
+TOOL_TARGET_KEYS = {
+    "Bash": "command", "Read": "file_path", "Write": "file_path",
+    "Edit": "file_path", "NotebookEdit": "notebook_path",
+    "Glob": "pattern", "Grep": "pattern",
+    "WebFetch": "url", "WebSearch": "query",
+    "Task": "description", "Agent": "description",
+}
+
+
+def tool_target(name, payload):
+    key = TOOL_TARGET_KEYS.get(name)
+    value = payload.get(key) if key else None
+    if not value:
+        return ""
+    value = " ".join(str(value).split())
+    return value if len(value) <= 120 else value[:117] + "..."
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "cairn"
+    protocol_version = "HTTP/1.1"
+
+    # The default handler logs every request to stderr, which buries the one
+    # line a person actually needs, the URL to open.
+    def log_message(self, fmt, *args):
+        pass
+
+    @property
+    def context(self):
+        return self.server.context
+
+    def send_json(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_text(self, text, status=200, kind="text/plain; charset=utf-8"):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        root = self.context["root"]
+        if self.path == "/":
+            return self.send_text(PAGE, kind="text/html; charset=utf-8")
+        if self.path == "/api/issues":
+            try:
+                return self.send_json(read_ledger(root, self.context["allow"]))
+            except CairnError as error:
+                return self.send_json({"error": str(error)}, 500)
+        if self.path == "/events":
+            return self.stream_events()
+        return self.send_text("no route for %s" % self.path, 404)
+
+    def do_POST(self):
+        root = self.context["root"]
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return self.send_text("body is not JSON", 400)
+
+        if self.path == "/run":
+            return self.start_run(root, payload)
+        if self.path.startswith("/api/issues/"):
+            issue_id = self.path[len("/api/issues/"):]
+            try:
+                changed = apply_change(root, issue_id, payload.get("field"),
+                                       payload.get("value"))
+            except CairnError as error:
+                return self.send_text(str(error), 400)
+            return self.send_json({"id": changed})
+        return self.send_text("no route for %s" % self.path, 404)
+
+    def start_run(self, root, payload):
+        prompt = (payload.get("prompt") or "").strip()
+        if not prompt:
+            return self.send_text("prompt is empty", 400)
+        if not agent_availability()["available"]:
+            return self.send_text(agent_availability()["reason"], 409)
+        state = self.context["agent"]
+        with self.context["lock"]:
+            if state.get("running"):
+                return self.send_text(
+                    "a run is already going; wait for it to finish", 409)
+            state["running"] = True
+        thread = threading.Thread(
+            target=run_agent,
+            args=(root, prompt, self.context["bus"], state, self.context["allow"]),
+            daemon=True)
+        thread.start()
+        return self.send_json({"started": True})
+
+    def stream_events(self):
+        bus = self.context["bus"]
+        channel = bus.subscribe()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            while True:
+                try:
+                    message = channel.get(timeout=15)
+                except queue.Empty:
+                    # A comment frame keeps the connection from being reaped
+                    # while nothing is happening.
+                    message = ": keepalive\n\n"
+                self.wfile.write(message.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            bus.unsubscribe(channel)
+
+
+def cmd_serve(args):
+    root = find_root()
+    bus = Broadcaster()
+    stop = threading.Event()
+    watcher = threading.Thread(target=watch_ledger, args=(root, bus, stop), daemon=True)
+    watcher.start()
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
+    server.context = {"root": root, "bus": bus, "lock": threading.Lock(),
+                      "allow": args.allow,
+                      "agent": {"running": False, "process": None}}
+    url = "http://%s:%d" % (args.host, server.server_port)
+    print("cairn serve: %s" % url)
+    print("reading %s" % (root / ".cairn"))
+    if not agent_availability()["available"]:
+        print(agent_availability()["reason"])
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("")
+    finally:
+        stop.set()
+        server.server_close()
+    return 0
+
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cairn</title>
+<style>
+  :root {
+    --granite-950:#0e1013; --granite-900:#171a1f; --granite-800:#23272e;
+    --granite-700:#363c45; --granite-600:#525a65; --granite-500:#737b87;
+    --granite-400:#99a0aa; --granite-300:#b8bdc4; --granite-200:#d1d4d7;
+    --granite-100:#e0e1e0;
+    --paper:#ecebe5; --paper-deep:#e2e0d8; --paper-edge:#d5d3ca;
+    --blaze:#b5661f; --blaze-deep:#85480f; --blaze-pale:#e6d4bb;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper); color: var(--granite-950);
+    font: 14px/1.55 var(--sans);
+    display: grid; grid-template-rows: auto 1fr auto; height: 100vh;
+  }
+
+  header {
+    display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap;
+    padding: 14px 22px; border-bottom: 1px solid var(--paper-edge);
+    background: var(--paper);
+  }
+  .wordmark { font: 600 15px/1 var(--mono); letter-spacing: .3em; text-transform: uppercase; }
+  .repo { font: 12px var(--mono); color: var(--granite-600); }
+  .spacer { flex: 1; }
+  .pill {
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .12em;
+    padding: 4px 9px; border: 1px solid var(--paper-edge); border-radius: 2px;
+    color: var(--granite-600);
+  }
+  .pill.warn { color: var(--blaze-deep); border-color: var(--blaze-pale); background: #f3e7d6; }
+  .pill.live { color: var(--granite-700); }
+  .pill.live::before {
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--blaze); margin-right: 7px; vertical-align: middle;
+  }
+  .pill.dead::before { background: var(--granite-400); }
+
+  main { display: grid; grid-template-columns: minmax(0,1fr) 420px; overflow: hidden; }
+  @media (max-width: 900px) { main { grid-template-columns: minmax(0,1fr); } aside { display: none; } }
+
+  .board { overflow-y: auto; padding: 20px 22px 30px; }
+  .lane { margin-bottom: 26px; }
+  .lane h2 {
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .18em;
+    color: var(--granite-600); padding-bottom: 8px; border-bottom: 1px solid var(--paper-edge);
+    display: flex; gap: 10px; align-items: baseline;
+  }
+  .lane h2 .count { color: var(--granite-400); }
+  .cards { display: grid; gap: 8px; margin-top: 12px;
+           grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+
+  .card {
+    text-align: left; width: 100%; cursor: pointer; font: inherit;
+    background: var(--paper-deep); border: 1px solid var(--paper-edge);
+    border-left: 3px solid var(--granite-300);
+    border-radius: 2px; padding: 11px 13px; display: grid; gap: 6px;
+  }
+  .card:hover { border-left-color: var(--blaze); background: #e8e6de; }
+  .card:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
+  .card[aria-selected="true"] { border-left-color: var(--blaze); background: #e8e6de; }
+  .card .id { font: 11px var(--mono); color: var(--granite-600); letter-spacing: .06em; }
+  .card .title { font-weight: 550; line-height: 1.35; }
+  .card .meta { display: flex; gap: 7px; flex-wrap: wrap; font: 11px var(--mono); color: var(--granite-500); }
+  .tag { border: 1px solid var(--paper-edge); border-radius: 2px; padding: 1px 6px; background: var(--paper); }
+  .tag.p0, .tag.p1 { color: var(--blaze-deep); border-color: var(--blaze-pale); }
+  .card.closed { opacity: .5; }
+  .card.closed .title { text-decoration: line-through; text-decoration-thickness: 1px; }
+
+  aside { border-left: 1px solid var(--paper-edge); display: grid;
+          grid-template-rows: auto minmax(0,1fr); overflow: hidden; background: var(--paper-deep); }
+  .tabs { display: flex; border-bottom: 1px solid var(--paper-edge); }
+  .tabs button {
+    flex: 1; background: none; border: 0; cursor: pointer; padding: 11px 8px;
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .14em;
+    color: var(--granite-500); border-bottom: 2px solid transparent;
+  }
+  .tabs button[aria-selected="true"] { color: var(--granite-950); border-bottom-color: var(--blaze); }
+  .tabs button:focus-visible { outline: 2px solid var(--blaze); outline-offset: -2px; }
+  .panel { overflow-y: auto; padding: 18px; }
+  .panel[hidden] { display: none; }
+
+  .detail h3 { font-size: 16px; line-height: 1.3; margin-bottom: 4px; }
+  .detail .id { font: 11px var(--mono); color: var(--granite-600); }
+  .detail dl { margin: 14px 0; display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; font: 12px var(--mono); }
+  .detail dt { color: var(--granite-500); }
+  .detail pre { white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono);
+                background: var(--paper); border: 1px solid var(--paper-edge); padding: 11px; border-radius: 2px; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0; }
+  .actions button {
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .1em;
+    padding: 6px 11px; cursor: pointer; border-radius: 2px;
+    border: 1px solid var(--granite-300); background: var(--paper); color: var(--granite-800);
+  }
+  .actions button:hover { border-color: var(--blaze); color: var(--blaze-deep); }
+  .actions button:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
+  .actions button[aria-pressed="true"] { background: var(--granite-950); color: var(--paper); border-color: var(--granite-950); }
+
+  .feed { display: grid; gap: 9px; font: 12px/1.55 var(--mono); }
+  .ev { padding: 8px 10px; border-radius: 2px; border: 1px solid var(--paper-edge); background: var(--paper); }
+  .ev.tool { border-left: 3px solid var(--granite-400); }
+  .ev.tool b { color: var(--granite-950); font-weight: 600; }
+  .ev.tool span { color: var(--granite-600); word-break: break-all; }
+  .ev.text { border-left: 3px solid var(--blaze); font-family: var(--sans); font-size: 13px; white-space: pre-wrap; }
+  .ev.meta { color: var(--granite-500); border: 0; background: none; padding: 2px 0; }
+  .ev.err { border-left: 3px solid #a33; color: #7a2020; white-space: pre-wrap; }
+
+  form.prompt { display: flex; gap: 9px; padding: 12px 22px;
+                border-top: 1px solid var(--paper-edge); background: var(--paper); }
+  form.prompt input {
+    flex: 1; font: 13px var(--mono); padding: 10px 12px; border-radius: 2px;
+    border: 1px solid var(--granite-300); background: var(--paper-deep); color: var(--granite-950);
+  }
+  form.prompt input:focus-visible { outline: 2px solid var(--blaze); outline-offset: 1px; border-color: var(--blaze); }
+  form.prompt button {
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .14em;
+    padding: 0 20px; cursor: pointer; border-radius: 2px;
+    border: 1px solid var(--granite-950); background: var(--granite-950); color: var(--paper);
+  }
+  form.prompt button:disabled { opacity: .4; cursor: not-allowed; }
+  form.prompt button:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
+  .empty { color: var(--granite-500); font: 12px var(--mono); padding: 10px 0; }
+</style>
+</head>
+<body>
+  <header>
+    <span class="wordmark">cairn</span>
+    <span class="repo" id="repo"></span>
+    <span class="spacer"></span>
+    <span class="pill" id="map"></span>
+    <span class="pill live dead" id="conn">connecting</span>
+  </header>
+
+  <main>
+    <div class="board" id="board"></div>
+    <aside>
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tab-detail" aria-selected="true" aria-controls="panel-detail">Issue</button>
+        <button role="tab" id="tab-feed" aria-selected="false" aria-controls="panel-feed">Agent</button>
+      </div>
+      <div class="panel detail" id="panel-detail" role="tabpanel" aria-labelledby="tab-detail">
+        <p class="empty">Select an issue.</p>
+      </div>
+      <div class="panel" id="panel-feed" role="tabpanel" aria-labelledby="tab-feed" hidden>
+        <div class="feed" id="feed"><p class="empty">No run yet.</p></div>
+      </div>
+    </aside>
+  </main>
+
+  <form class="prompt" id="prompt">
+    <input id="promptText" placeholder="Hand it a feature and watch the issues move" autocomplete="off">
+    <button type="submit" id="runBtn">Run</button>
+  </form>
+
+<script>
+const LANES = [
+  ["ready", "Ready"], ["in_progress", "In progress"],
+  ["blocked", "Blocked"], ["done", "Closed"],
+];
+let state = { issues: [], selected: null, running: false };
+
+const el = (id) => document.getElementById(id);
+const laneOf = (i) =>
+  (i.status === "closed" || i.status === "dropped") ? "done"
+  : i.status === "in_progress" ? "in_progress"
+  : i.blocked ? "blocked" : "ready";
+
+function card(issue) {
+  const b = document.createElement("button");
+  b.className = "card" + (laneOf(issue) === "done" ? " closed" : "");
+  b.setAttribute("aria-selected", String(state.selected === issue.id));
+  b.onclick = () => { state.selected = issue.id; render(); showTab("detail"); };
+  // Everything below is written with textContent. The ledger is a folder of
+  // files a person edits by hand, so it is not trusted markup.
+  const blockers = (issue.blocked_by || []).join(", ");
+  const line = (cls, text) => {
+    const s = document.createElement("span");
+    s.className = cls;
+    s.textContent = text;
+    return s;
+  };
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.append(line("tag p" + issue.priority, "P" + issue.priority),
+              line("tag", issue.type));
+  if (blockers) meta.append(line("tag", "waits on " + blockers));
+  b.append(line("id", issue.id), line("title", issue.title), meta);
+  return b;
+}
+
+function render() {
+  const board = el("board");
+  board.textContent = "";
+  for (const [key, label] of LANES) {
+    const items = state.issues.filter((i) => laneOf(i) === key);
+    if (!items.length) continue;
+    const lane = document.createElement("section");
+    lane.className = "lane";
+    lane.innerHTML = `<h2>${label} <span class="count">${items.length}</span></h2>`;
+    const cards = document.createElement("div");
+    cards.className = "cards";
+    items.forEach((i) => cards.appendChild(card(i)));
+    lane.appendChild(cards);
+    board.appendChild(lane);
+  }
+  if (!state.issues.length) board.innerHTML = '<p class="empty">No issues yet.</p>';
+  renderDetail();
+}
+
+function renderDetail() {
+  const panel = el("panel-detail");
+  const issue = state.issues.find((i) => i.id === state.selected);
+  if (!issue) { panel.innerHTML = '<p class="empty">Select an issue.</p>'; return; }
+  panel.textContent = "";
+  const head = document.createElement("div");
+  const idLine = document.createElement("span");
+  idLine.className = "id";
+  idLine.textContent = issue.id;
+  const heading = document.createElement("h3");
+  heading.textContent = issue.title;
+  head.append(idLine, heading);
+  panel.appendChild(head);
+
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  ["open", "in_progress", "closed", "dropped"].forEach((s) => {
+    const b = document.createElement("button");
+    b.textContent = s.replace("_", " ");
+    b.setAttribute("aria-pressed", String(issue.status === s));
+    b.onclick = () => setStatus(issue.id, s);
+    actions.appendChild(b);
+  });
+  panel.appendChild(actions);
+
+  const dl = document.createElement("dl");
+  const rows = [
+    ["status", issue.blocked && issue.status === "open" ? "open, blocked" : issue.status],
+    ["priority", "P" + issue.priority], ["type", issue.type],
+    ["feature", issue.feature || "none"],
+    ["waits on", (issue.blocked_by || []).join(", ") || "nothing"],
+    ["blocks", (issue.blocks || []).join(", ") || "nothing"],
+    ["files", (issue.files || []).join(", ") || "none"],
+    ["acceptance", issue.acceptance || "none"],
+    ["path", issue.path],
+  ];
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd"); dd.textContent = v;
+    dl.append(dt, dd);
+  }
+  panel.appendChild(dl);
+
+  if (issue.body && issue.body.trim()) {
+    const pre = document.createElement("pre");
+    pre.textContent = issue.body.trim();
+    panel.appendChild(pre);
+  }
+}
+
+async function setStatus(id, status) {
+  const res = await fetch(`/api/issues/${id}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ field: "status", value: status }),
+  });
+  if (!res.ok) pushEvent({ kind: "error", text: await res.text() });
+  await load();
+}
+
+async function load() {
+  const res = await fetch("/api/issues");
+  const data = await res.json();
+  state.issues = data.issues;
+  el("repo").textContent = data.repo || "";
+  const map = el("map");
+  map.textContent = data.map.note.replace(/^map: /, "map ");
+  map.className = "pill" + (data.map.stale ? " warn" : "");
+  if (!data.agent.available) {
+    el("promptText").disabled = true;
+    el("runBtn").disabled = true;
+    el("promptText").placeholder = data.agent.reason;
+  }
+  render();
+}
+
+function showTab(which) {
+  for (const name of ["detail", "feed"]) {
+    el("tab-" + name).setAttribute("aria-selected", String(name === which));
+    el("panel-" + name).hidden = name !== which;
+  }
+}
+el("tab-detail").onclick = () => showTab("detail");
+el("tab-feed").onclick = () => showTab("feed");
+
+function pushEvent(ev) {
+  const feed = el("feed");
+  const empty = feed.querySelector(".empty");
+  if (empty) empty.remove();
+  const node = document.createElement("div");
+  if (ev.kind === "tool") {
+    node.className = "ev tool";
+    node.innerHTML = "<b></b> <span></span>";
+    node.querySelector("b").textContent = ev.tool;
+    node.querySelector("span").textContent = ev.target || "";
+  } else if (ev.kind === "text") {
+    node.className = "ev text"; node.textContent = ev.text;
+  } else if (ev.kind === "error") {
+    node.className = "ev err"; node.textContent = ev.text;
+  } else if (ev.kind === "result") {
+    node.className = "ev meta";
+    const cost = ev.cost != null ? `$${ev.cost.toFixed(4)}` : "";
+    node.textContent = `done. ${ev.turns} turns, ${Math.round((ev.ms || 0) / 1000)}s, ${cost}`;
+  } else if (ev.kind === "start") {
+    node.className = "ev meta"; node.textContent = "running: " + ev.prompt;
+  } else if (ev.kind === "session") {
+    node.className = "ev meta"; node.textContent = "session " + ev.session.slice(0, 8);
+  } else if (ev.kind === "end") {
+    node.className = "ev meta"; node.textContent = "agent finished";
+  } else { return; }
+  feed.appendChild(node);
+  feed.parentElement.scrollTop = feed.parentElement.scrollHeight;
+}
+
+const stream = new EventSource("/events");
+stream.onopen = () => { el("conn").className = "pill live"; el("conn").textContent = "live"; };
+stream.onerror = () => { el("conn").className = "pill live dead"; el("conn").textContent = "reconnecting"; };
+stream.addEventListener("ledger", load);
+stream.addEventListener("agent", (e) => {
+  const data = JSON.parse(e.data);
+  if (data.kind === "batch") data.items.forEach(pushEvent);
+  else pushEvent(data);
+  if (data.kind === "start") { state.running = true; el("runBtn").disabled = true; showTab("feed"); }
+  if (data.kind === "end") { state.running = false; el("runBtn").disabled = false; }
+});
+
+el("prompt").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = el("promptText").value.trim();
+  if (!text || state.running) return;
+  el("promptText").value = "";
+  const res = await fetch("/run", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: text }),
+  });
+  if (!res.ok) pushEvent({ kind: "error", text: await res.text() });
+};
+
+load();
+</script>
+</body>
+</html>
+"""
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="cairn", description="Issues, a repo map, and decisions as plain markdown.")
@@ -742,6 +1458,16 @@ def build_parser():
         return item
 
     sub("init", "Create .cairn with MAP.md and DECISIONS.md in this directory.", cmd_init)
+
+    server = sub("serve", "Open the ledger in a browser and run work from it.", cmd_serve)
+    server.add_argument("--port", type=int, default=7878)
+    server.add_argument("--host", default="127.0.0.1",
+                        help="loopback by default; this serves your repo and runs an agent")
+    server.add_argument("--open", action="store_true", help="open a browser window")
+    server.add_argument("--allow", choices=("ask", "edits", "all"), default="edits",
+                        help="what a run may do without you: ask denies anything "
+                             "needing approval, edits lets it write files, all "
+                             "removes every gate")
 
     new = sub("new", "Create an issue with the next CN id.", cmd_new)
     new.add_argument("title", help="one imperative line, under 80 characters")
