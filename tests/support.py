@@ -19,7 +19,9 @@ from datetime import date
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CAIRN = REPO_ROOT / "cairn"
+# CAIRN_BIN points the suite at a copy of the CLI. Mutation testing needs it:
+# breaking a test's target must never mean editing the file in the working tree.
+CAIRN = Path(os.environ.get("CAIRN_BIN") or (REPO_ROOT / "cairn"))
 
 CHECK_RE = re.compile(r"^check: (\d+) problems? in (\d+) issues?$", re.M)
 

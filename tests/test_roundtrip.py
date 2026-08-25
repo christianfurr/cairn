@@ -54,7 +54,7 @@ class RoundTripUnitTests(unittest.TestCase):
         self.assertEqual(doc.body, body)
 
     def test_unicode_body_and_fields_round_trip(self):
-        body = "\nCafé naïve —→ 日本語 \U0001f5ff\n"
+        body = "\nCafé naïve → 日本語 \U0001f5ff\n"
         self.round_trip(issue_text(title="Fix the café naïve path", body=body))
 
     def test_missing_trailing_newline_round_trips(self):

@@ -53,6 +53,26 @@ class CheckAccountingTests(CairnTestCase):
         self.assertIn("map: 2 commits behind HEAD since", done.stdout)
         self.assertEqual(self.check_counts(done), (0, 0))
 
+    def test_a_file_appearing_since_the_stamp_makes_the_map_stale(self):
+        (self.repo / "brand_new.py").write_text("x = 1\n")
+        self.git("add", "brand_new.py")
+        self.commit("add a file")
+        done = self.cairn("check", expect=1)
+        self.assertIn("appeared or disappeared since", done.stdout)
+        self.assertEqual(self.check_counts(done), (1, 0))
+
+    def test_an_edit_only_commit_leaves_the_map_fresh(self):
+        (self.repo / "brand_new.py").write_text("x = 1\n")
+        self.git("add", "brand_new.py")
+        self.commit("add a file")
+        self.cairn("map", "--stamp")
+        (self.repo / "brand_new.py").write_text("x = 2\n")
+        self.git("add", "brand_new.py")
+        self.commit("edit that file")
+        done = self.cairn("check")
+        self.assertNotIn("appeared or disappeared", done.stdout)
+        self.assertEqual(self.check_counts(done), (0, 0))
+
     def test_an_unknown_verified_at_sha_counts_as_a_problem(self):
         path = self.repo / ".cairn" / "MAP.md"
         text = self.read(path)
