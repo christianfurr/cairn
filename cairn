@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 import webbrowser
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -879,24 +880,176 @@ def apply_change(root, issue_id, field, value):
 
 PERMISSION_MODES = {"ask": None, "edits": "acceptEdits", "all": "bypassPermissions"}
 
+# acceptEdits lets a run write files but still gates every shell command, so
+# "This command requires approval" is what a run hits the moment it reaches for
+# the CLI. A headless session has nobody to ask, so the call is simply denied.
+# Naming the tools up front is the narrow fix: the agent gets the cairn CLI and
+# read-only git, and nothing else, instead of the whole shell.
+# Rule syntax is a command prefix then a space then a star, per the Claude Code
+# permissions docs. "Bash(cairn:*)" is NOT the syntax and silently matches nothing.
+ALLOWED_TOOLS = (
+    "Read", "Write", "Edit", "Glob", "Grep", "TodoWrite", "Task", "Skill",
+    "Bash(cairn *)", "Bash(./cairn *)",
+    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)",
+)
 
-def run_agent(root, prompt, bus, state, allow="edits"):
-    """Spawn the agent and relay its stream. One run at a time, on purpose."""
-    command = [AGENT_BINARY, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+
+MAX_CONCURRENT_RUNS = 3
+
+DIRECTOR_PREAMBLE = (
+    "Use the director skill for this work. Invoke it with the Skill tool before "
+    "anything else, then follow its phases. This repo keeps its ledger in .cairn, "
+    "so read .cairn/MAP.md first, write plans and reviews there, and move issues "
+    "with the cairn CLI or by editing the markdown directly."
+)
+
+
+class Chats:
+    """Every conversation the page can hold, and the runs attached to them.
+
+    Deliberately in memory. Chat scrollback is transient session state, which the
+    cairn convention says does not belong in .cairn. What survives a restart is
+    what the run wrote to the ledger, which is the record that matters.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._chats = {}
+        self._order = []
+        self._counter = 0
+
+    def create(self, title=None):
+        with self._lock:
+            self._counter += 1
+            chat_id = "c%d" % self._counter
+            self._chats[chat_id] = {
+                "id": chat_id,
+                "title": title or "Chat %d" % self._counter,
+                "session": str(uuid.uuid4()),
+                "turns": 0,
+                "running": False,
+                "process": None,
+                "files": [],
+                "log": [],
+            }
+            self._order.append(chat_id)
+            return self._public(self._chats[chat_id])
+
+
+    def listing(self):
+        with self._lock:
+            return [self._public(self._chats[key]) for key in self._order]
+
+    @staticmethod
+    def _public(chat):
+        return {key: chat[key] for key in
+                ("id", "title", "session", "turns", "running", "files")}
+
+    def running_count(self):
+        with self._lock:
+            return sum(1 for chat in self._chats.values() if chat["running"])
+
+    def claim(self, chat_id):
+        """Mark a chat busy, or say why it cannot start."""
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                return None, "no chat %s; open a new one" % chat_id
+            if chat["running"]:
+                return None, "that chat is already working; wait for it to finish"
+            busy = sum(1 for other in self._chats.values() if other["running"])
+            if busy >= MAX_CONCURRENT_RUNS:
+                return None, ("%d runs are already going, which is the limit; every run "
+                              "shares this working tree and costs money"
+                              % MAX_CONCURRENT_RUNS)
+            chat["running"] = True
+            chat["turns"] += 1
+            return dict(chat), None
+
+    def update(self, chat_id, **fields):
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is not None:
+                chat.update(fields)
+
+    def note_files(self, chat_id, paths):
+        """Remember what a run has touched, so overlaps can be reported."""
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                return
+            seen = set(chat["files"])
+            chat["files"] = chat["files"] + [p for p in paths if p not in seen]
+
+    def overlaps(self, chat_id):
+        """Files this chat and another running chat have both touched."""
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                return []
+            mine = set(chat["files"])
+            shared = set()
+            for other in self._chats.values():
+                if other["id"] == chat_id or not other["running"]:
+                    continue
+                shared |= mine.intersection(other["files"])
+            return sorted(shared)
+
+    def remove(self, chat_id):
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            if chat is None:
+                return "no chat %s" % chat_id
+            if chat["running"]:
+                return "that chat is still working; stop it before closing it"
+            del self._chats[chat_id]
+            self._order.remove(chat_id)
+            return None
+
+    def stop(self, chat_id):
+        with self._lock:
+            chat = self._chats.get(chat_id)
+            process = chat and chat["process"]
+        if process is None:
+            return "nothing is running in that chat"
+        process.terminate()
+        return None
+
+
+def run_agent(root, prompt, bus, chats, chat, allow="edits"):
+    """Spawn one chat's turn and relay its stream, tagged with the chat id.
+
+    Several of these run at once, so nothing here may touch shared state except
+    through the Chats registry, which holds its own lock.
+    """
+    chat_id = chat["id"]
+    say = lambda payload: bus.publish("agent", dict(payload, chat=chat_id))
+
+    command = [AGENT_BINARY, "-p", prompt, "--output-format", "stream-json",
+               "--verbose", "--append-system-prompt", DIRECTOR_PREAMBLE]
+    # First turn names the session so later turns can resume it.
+    if chat["turns"] <= 1:
+        command += ["--session-id", chat["session"]]
+    else:
+        command += ["--resume", chat["session"]]
     mode = PERMISSION_MODES.get(allow)
     if mode:
         command += ["--permission-mode", mode]
-    bus.publish("agent", {"kind": "start", "prompt": prompt})
+    if allow == "edits":
+        command += ["--allowed-tools"] + list(ALLOWED_TOOLS)
+
+    say({"kind": "start", "prompt": prompt, "turn": chat["turns"]})
     try:
         process = subprocess.Popen(
             command, cwd=str(root), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1)
     except OSError as error:
-        state["running"] = False
-        bus.publish("agent", {"kind": "error", "text": str(error)})
+        chats.update(chat_id, running=False, process=None)
+        say({"kind": "error", "text": str(error)})
+        say({"kind": "end", "code": -1})
         return
 
-    state["process"] = process
+    chats.update(chat_id, process=process)
     for line in process.stdout:
         line = line.strip()
         if not line:
@@ -904,20 +1057,42 @@ def run_agent(root, prompt, bus, state, allow="edits"):
         try:
             event = json.loads(line)
         except ValueError:
-            bus.publish("agent", {"kind": "raw", "text": line[:400]})
+            say({"kind": "raw", "text": line[:400]})
             continue
         rendered = render_event(event)
-        if rendered is not None:
-            bus.publish("agent", rendered)
+        if rendered is None:
+            continue
+        touched = touched_paths(rendered)
+        if touched:
+            chats.note_files(chat_id, touched)
+            shared = chats.overlaps(chat_id)
+            if shared:
+                say({"kind": "collision", "files": shared[:6]})
+        say(rendered)
 
     stderr = (process.stderr.read() or "").strip()
     process.wait()
-    state["running"] = False
-    state["process"] = None
+    chats.update(chat_id, running=False, process=None)
     if process.returncode != 0:
-        bus.publish("agent", {"kind": "error",
-                              "text": stderr[:600] or "exit %s" % process.returncode})
-    bus.publish("agent", {"kind": "end", "code": process.returncode})
+        say({"kind": "error",
+             "text": stderr[:600] or "exit %s" % process.returncode})
+    say({"kind": "end", "code": process.returncode})
+
+
+def chat_title(prompt):
+    """A short label from the first line of what was asked."""
+    text = " ".join(prompt.split())
+    return text if len(text) <= 48 else text[:45] + "..."
+
+
+def touched_paths(rendered):
+    """Files a rendered batch says the agent wrote. Drives collision warnings."""
+    if rendered.get("kind") != "batch":
+        return []
+    writers = ("Write", "Edit", "NotebookEdit")
+    return [item["target"] for item in rendered["items"]
+            if item.get("kind") == "tool" and item.get("tool") in writers
+            and item.get("target")]
 
 
 def render_event(event):
@@ -937,11 +1112,23 @@ def render_event(event):
             if block.get("type") == "text" and block.get("text", "").strip():
                 parts.append({"kind": "text", "text": block["text"]})
             elif block.get("type") == "tool_use":
-                parts.append({"kind": "tool", "tool": block.get("name", "tool"),
+                # id carried through so the outcome can find this row again. A
+                # tool_use is a request; whether it ran arrives later.
+                parts.append({"kind": "tool", "id": block.get("id", ""),
+                              "tool": block.get("name", "tool"),
                               "target": tool_target(block.get("name"), block.get("input", {}))})
         if not parts:
             return None
         return {"kind": "batch", "items": parts}
+    if kind == "user":
+        outcomes = []
+        for block in event.get("message", {}).get("content", []):
+            if block.get("type") != "tool_result":
+                continue
+            outcomes.append({"kind": "outcome", "id": block.get("tool_use_id", ""),
+                             "failed": bool(block.get("is_error")),
+                             "detail": tool_result_detail(block)})
+        return {"kind": "batch", "items": outcomes} if outcomes else None
     if kind == "result" or "total_cost_usd" in event:
         return {"kind": "result",
                 "turns": event.get("num_turns"),
@@ -949,6 +1136,16 @@ def render_event(event):
                 "cost": event.get("total_cost_usd"),
                 "error": bool(event.get("is_error"))}
     return None
+
+
+def tool_result_detail(block):
+    """The first useful line of a tool result, so a denial says why."""
+    content = block.get("content")
+    if isinstance(content, list):
+        content = " ".join(part.get("text", "") for part in content
+                           if isinstance(part, dict))
+    text = " ".join(str(content or "").split())
+    return text if len(text) <= 160 else text[:157] + "..."
 
 
 TOOL_TARGET_KEYS = {
@@ -1007,6 +1204,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(read_ledger(root, self.context["allow"]))
             except CairnError as error:
                 return self.send_json({"error": str(error)}, 500)
+        if self.path == "/api/chats":
+            return self.send_json({"chats": self.context["chats"].listing(),
+                                   "limit": MAX_CONCURRENT_RUNS})
         if self.path == "/events":
             return self.stream_events()
         return self.send_text("no route for %s" % self.path, 404)
@@ -1021,6 +1221,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/run":
             return self.start_run(root, payload)
+        if self.path == "/api/chats":
+            chat = self.context["chats"].create(title=payload.get("title"))
+            self.context["bus"].publish("chats", {"reason": "opened"})
+            return self.send_json(chat)
+        if self.path.startswith("/api/chats/") and self.path.endswith("/stop"):
+            chat_id = self.path[len("/api/chats/"):-len("/stop")]
+            problem = self.context["chats"].stop(chat_id)
+            if problem:
+                return self.send_text("serve: %s" % problem, 409)
+            return self.send_json({"stopped": chat_id})
+        if self.path.startswith("/api/chats/") and self.path.endswith("/close"):
+            chat_id = self.path[len("/api/chats/"):-len("/close")]
+            problem = self.context["chats"].remove(chat_id)
+            if problem:
+                return self.send_text("serve: %s" % problem, 409)
+            self.context["bus"].publish("chats", {"reason": "closed"})
+            return self.send_json({"closed": chat_id})
         if self.path.startswith("/api/issues/"):
             issue_id = self.path[len("/api/issues/"):]
             try:
@@ -1037,18 +1254,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text("prompt is empty", 400)
         if not agent_availability()["available"]:
             return self.send_text(agent_availability()["reason"], 409)
-        state = self.context["agent"]
-        with self.context["lock"]:
-            if state.get("running"):
-                return self.send_text(
-                    "a run is already going; wait for it to finish", 409)
-            state["running"] = True
-        thread = threading.Thread(
+        chats = self.context["chats"]
+        chat_id = payload.get("chat")
+        if not chat_id:
+            # A prompt with no chat opens one, titled from what was asked.
+            chat = chats.create(title=chat_title(prompt))
+            chat_id = chat["id"]
+        chat, refusal = chats.claim(chat_id)
+        if refusal:
+            return self.send_text("serve: %s" % refusal, 409)
+        threading.Thread(
             target=run_agent,
-            args=(root, prompt, self.context["bus"], state, self.context["allow"]),
-            daemon=True)
-        thread.start()
-        return self.send_json({"started": True})
+            args=(root, prompt, self.context["bus"], chats, chat,
+                  self.context["allow"]),
+            daemon=True).start()
+        return self.send_json({"chat": chat_id, "turn": chat["turns"]})
 
     def stream_events(self):
         bus = self.context["bus"]
@@ -1083,9 +1303,8 @@ def cmd_serve(args):
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
-    server.context = {"root": root, "bus": bus, "lock": threading.Lock(),
-                      "allow": args.allow,
-                      "agent": {"running": False, "process": None}}
+    server.context = {"root": root, "bus": bus, "allow": args.allow,
+                      "chats": Chats()}
     url = "http://%s:%d" % (args.host, server.server_port)
     print("cairn serve: %s" % url)
     print("reading %s" % (root / ".cairn"))
@@ -1109,355 +1328,1022 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cairn</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20fill%3D%22%23ecebe5%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2225%22%20rx%3D%2211%22%20ry%3D%224%22%20fill%3D%22%23363c45%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2218%22%20rx%3D%228%22%20ry%3D%223.4%22%20fill%3D%22%23525a65%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2212%22%20rx%3D%225.5%22%20ry%3D%222.8%22%20fill%3D%22%2323272e%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%227%22%20rx%3D%223.4%22%20ry%3D%222.2%22%20fill%3D%22%23b5661f%22/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20fill%3D%22%230e1013%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2225%22%20rx%3D%2211%22%20ry%3D%224%22%20fill%3D%22%23525a65%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2218%22%20rx%3D%228%22%20ry%3D%223.4%22%20fill%3D%22%23737b87%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%2212%22%20rx%3D%225.5%22%20ry%3D%222.8%22%20fill%3D%22%2399a0aa%22/%3E%3Cellipse%20cx%3D%2216%22%20cy%3D%227%22%20rx%3D%223.4%22%20ry%3D%222.2%22%20fill%3D%22%23b5661f%22/%3E%3C/svg%3E">
 <style>
   :root {
+    /* Brand ramp, unchanged from the landing page. */
     --granite-950:#0e1013; --granite-900:#171a1f; --granite-800:#23272e;
     --granite-700:#363c45; --granite-600:#525a65; --granite-500:#737b87;
     --granite-400:#99a0aa; --granite-300:#b8bdc4; --granite-200:#d1d4d7;
     --granite-100:#e0e1e0;
-    --paper:#ecebe5; --paper-deep:#e2e0d8; --paper-edge:#d5d3ca;
+    /* one interpolated step: granite-500 measures 4.46 on granite-950 and the
+       10px mono labels need 4.5, so the dimmest readable tier sits here at 5.04 */
+    --granite-450:#7c8490;
+    --paper:#ecebe5; --paper-deep:#e2e0d8;
     --blaze:#b5661f; --blaze-deep:#85480f; --blaze-pale:#e6d4bb;
-    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --blaze-ink:#cd8339;   /* small blaze text: raw blaze is 4.43 on the ground */
+    /* Two semantic hues, desaturated to sit inside the granite world. */
+    --brick:#b5564b; --brick-ink:#d5897f; --brick-ground:#2a1a18;
+    --moss:#6e8f5f; --moss-ink:#a2bd92;
+    --attn-ground:#2a1c0e;
+    --veil:rgba(14,16,19,.78);   /* the ground at 78 percent, for the shortcut overlay */
+
+    /* Roles. The landing page is paper ground with granite ink.
+       This is the same palette inverted: granite ground, paper ink. */
+    --ground: var(--granite-950);
+    --surface: var(--granite-900);
+    --surface-hi: var(--granite-800);
+    --rule: var(--granite-800);
+    --rule-hi: var(--granite-700);
+    --ink: var(--paper);
+    --ink-2: var(--granite-200);
+    --ink-3: var(--granite-300);
+    --ink-4: var(--granite-400);
+    --ink-5: var(--granite-450);   /* dimmest tier that still clears WCAG AA */
+    --ink-6: var(--granite-500);   /* marks and 28px numerals only, never small text */
+    --focus: var(--granite-100);
+
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
     --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --gutter: 20px;
+    --r: 2px;
+    --fast: 110ms cubic-bezier(.2,.6,.3,1);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
   body {
-    background: var(--paper); color: var(--granite-950);
-    font: 14px/1.55 var(--sans);
-    display: grid; grid-template-rows: auto 1fr auto; height: 100vh;
+    background: var(--ground); color: var(--ink-2);
+    font: 13px/1.5 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    display: grid; grid-template-rows: auto minmax(0,1fr); overflow: hidden;
   }
+  ::selection { background: var(--blaze-deep); color: var(--paper); }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 
+  .cap {
+    font: 10px/1 var(--mono); text-transform: uppercase; letter-spacing: .2em;
+    color: var(--ink-5);
+  }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* ---------- masthead ---------- */
   header {
-    display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap;
-    padding: 14px 22px; border-bottom: 1px solid var(--paper-edge);
-    background: var(--paper);
+    height: 46px; display: flex; align-items: center; gap: 14px;
+    padding: 0 var(--gutter); border-bottom: 1px solid var(--rule);
+    background: var(--ground);
   }
-  .wordmark { font: 600 15px/1 var(--mono); letter-spacing: .3em; text-transform: uppercase; }
-  .repo { font: 12px var(--mono); color: var(--granite-600); }
-  .spacer { flex: 1; }
-  .pill {
-    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .12em;
-    padding: 4px 9px; border: 1px solid var(--paper-edge); border-radius: 2px;
-    color: var(--granite-600);
+  .wordmark {
+    font: 500 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .36em;
+    color: var(--ink);
   }
-  .pill.warn { color: var(--blaze-deep); border-color: var(--blaze-pale); background: #f3e7d6; }
-  .pill.live { color: var(--granite-700); }
-  .pill.live::before {
-    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
-    background: var(--blaze); margin-right: 7px; vertical-align: middle;
-  }
-  .pill.dead::before { background: var(--granite-400); }
+  .vrule { width: 1px; height: 16px; background: var(--rule-hi); }
+  .repo { font: 12px var(--mono); color: var(--ink-3); }
+  .mapnote { font: 11px var(--mono); color: var(--ink-5); }
+  .mapnote.stale { color: var(--brick-ink); }
+  .grow { flex: 1 1 auto; }
 
-  main { display: grid; grid-template-columns: minmax(0,1fr) 420px; overflow: hidden; }
-  @media (max-width: 900px) { main { grid-template-columns: minmax(0,1fr); } aside { display: none; } }
+  .lamp { display: inline-flex; align-items: center; gap: 7px; font: 11px var(--mono); color: var(--ink-4); }
+  .lamp i { width: 7px; height: 7px; flex: none; border: 1px solid var(--ink-5); }
+  .lamp.on i { background: var(--moss); border-color: var(--moss); }
+  .lamp.on { color: var(--ink-3); }
+  .lamp.work i { background: var(--blaze); border-color: var(--blaze); animation: breathe 1.5s ease-in-out infinite; }
+  .lamp.work { color: var(--blaze-ink); }
+  .lamp.bad i { background: var(--brick); border-color: var(--brick); }
+  .lamp.bad { color: var(--brick-ink); }
+  @keyframes breathe { 0%,100% { opacity: 1 } 50% { opacity: .3 } }
 
-  .board { overflow-y: auto; padding: 20px 22px 30px; }
-  .lane { margin-bottom: 26px; }
-  .lane h2 {
-    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .18em;
-    color: var(--granite-600); padding-bottom: 8px; border-bottom: 1px solid var(--paper-edge);
-    display: flex; gap: 10px; align-items: baseline;
+  /* ---------- shell ---------- */
+  main { display: grid; grid-template-columns: minmax(0,1fr) 446px; overflow: hidden; }
+  @media (max-width: 1180px) { main { grid-template-columns: minmax(0,1fr) 384px; } }
+  /* below the two pane threshold the whole document scrolls as one column */
+  @media (max-width: 900px) {
+    body { height: auto; overflow: auto; display: block; }
+    main { display: block; overflow: visible; }
+    .board { display: block; overflow: visible; }
+    .scroll { overflow: visible; }
+    .hints { position: static; }
+    aside { display: block; overflow: visible; border-left: 0; border-top: 1px solid var(--rule); }
+    .railhead { height: 46px; }
+    .timeline { overflow: visible; min-height: 260px; }
   }
-  .lane h2 .count { color: var(--granite-400); }
-  .cards { display: grid; gap: 8px; margin-top: 12px;
-           grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
 
-  .card {
-    text-align: left; width: 100%; cursor: pointer; font: inherit;
-    background: var(--paper-deep); border: 1px solid var(--paper-edge);
-    border-left: 3px solid var(--granite-300);
-    border-radius: 2px; padding: 11px 13px; display: grid; gap: 6px;
+  /* ribbon, scrolling register, key hints */
+  .board { overflow: hidden; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+
+  /* ---------- state ribbon ---------- */
+  .ribbon { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); border-bottom: 1px solid var(--rule); }
+  .cell { padding: 13px var(--gutter) 14px; border-left: 1px solid var(--rule); }
+  .cell:first-child { border-left: 0; }
+  .cell .n { display: block; font: 400 28px/1 var(--mono); letter-spacing: -.02em; color: var(--ink-6); font-variant-numeric: tabular-nums; }
+  .cell .l { display: block; margin-top: 9px; }
+  .cell.hot .n { color: var(--blaze); }
+  .cell.hot .l { color: var(--ink-3); }
+  .cell.live .n { color: var(--ink); }
+  .cell.live .l { color: var(--ink-3); }
+  .cell.bad .n { color: var(--brick); }
+  .cell.bad .l { color: var(--brick-ink); }
+  .cell.inert .n { color: var(--ink-4); }
+
+  /* ---------- bands ---------- */
+  .scroll { overflow-y: auto; padding: 18px 0 26px; }
+  .band { margin-bottom: 22px; }
+  .band > h2 { display: flex; align-items: baseline; gap: 10px; padding: 0 var(--gutter) 9px; }
+  .band > h2 .k { color: var(--ink-4); }
+  .band > h2 .c { color: var(--ink-5); font-variant-numeric: tabular-nums; }
+  .band.ready > h2 .k { color: var(--blaze-ink); }
+  .band.moving > h2 .k { color: var(--ink); }
+  .band.blocked > h2 .k { color: var(--brick-ink); }
+  .hairline { height: 1px; background: var(--rule); margin: 0 var(--gutter) 10px; }
+
+  .note {
+    margin: 0 var(--gutter); padding: 11px 13px; border: 1px dashed var(--rule-hi);
+    font: 12px var(--mono); color: var(--ink-4); border-radius: var(--r);
   }
-  .card:hover { border-left-color: var(--blaze); background: #e8e6de; }
-  .card:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
-  .card[aria-selected="true"] { border-left-color: var(--blaze); background: #e8e6de; }
-  .card .id { font: 11px var(--mono); color: var(--granite-600); letter-spacing: .06em; }
-  .card .title { font-weight: 550; line-height: 1.35; }
-  .card .meta { display: flex; gap: 7px; flex-wrap: wrap; font: 11px var(--mono); color: var(--granite-500); }
-  .tag { border: 1px solid var(--paper-edge); border-radius: 2px; padding: 1px 6px; background: var(--paper); }
-  .tag.p0, .tag.p1 { color: var(--blaze-deep); border-color: var(--blaze-pale); }
-  .card.closed { opacity: .5; }
-  .card.closed .title { text-decoration: line-through; text-decoration-thickness: 1px; }
+  .note.banner { margin-bottom: 20px; }
+  .note.bad { border: 1px solid var(--brick); border-left-width: 2px; border-style: solid;
+              background: var(--brick-ground); color: var(--brick-ink); }
+  .note.bad b { display: block; color: var(--brick-ink); font-weight: 600; margin-bottom: 4px; }
+  .note .sub { display: block; margin-top: 5px; color: var(--ink-5); font-family: var(--sans); font-size: 12px; }
 
-  aside { border-left: 1px solid var(--paper-edge); display: grid;
-          grid-template-rows: auto minmax(0,1fr); overflow: hidden; background: var(--paper-deep); }
-  .tabs { display: flex; border-bottom: 1px solid var(--paper-edge); }
-  .tabs button {
-    flex: 1; background: none; border: 0; cursor: pointer; padding: 11px 8px;
-    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .14em;
-    color: var(--granite-500); border-bottom: 2px solid transparent;
+  /* every issue hangs off the plumb line in the gutter */
+  .item { position: relative; padding-left: var(--gutter); padding-right: var(--gutter); }
+  .item::before {
+    content: ""; position: absolute; left: 9px; top: 0; bottom: 0; width: 1px;
+    background: var(--rule);
   }
-  .tabs button[aria-selected="true"] { color: var(--granite-950); border-bottom-color: var(--blaze); }
-  .tabs button:focus-visible { outline: 2px solid var(--blaze); outline-offset: -2px; }
-  .panel { overflow-y: auto; padding: 18px; }
-  .panel[hidden] { display: none; }
+  .item.on::before { left: 8px; width: 2px; background: var(--ink); }
+  .row {
+    display: block; width: 100%; text-align: left; font: inherit; color: inherit;
+    background: none; border: 0; cursor: pointer; border-radius: var(--r);
+    transition: background var(--fast), color var(--fast);
+  }
+  .row:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 
-  .detail h3 { font-size: 16px; line-height: 1.3; margin-bottom: 4px; }
-  .detail .id { font: 11px var(--mono); color: var(--granite-600); }
-  .detail dl { margin: 14px 0; display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; font: 12px var(--mono); }
-  .detail dt { color: var(--granite-500); }
-  .detail pre { white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono);
-                background: var(--paper); border: 1px solid var(--paper-edge); padding: 11px; border-radius: 2px; }
-  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0; }
-  .actions button {
+  /* the one elevated surface on the page: work you can act on */
+  .item.ready { margin-bottom: 9px; }
+  .item.ready .row {
+    background: var(--surface-hi); border: 1px solid var(--rule-hi);
+    border-left: 2px solid var(--blaze); padding: 12px 15px 13px;
+  }
+  .item.ready .row:hover { border-color: var(--ink-5); border-left-color: var(--blaze); }
+  /* underway, not waiting on you: the rule matches the ribbon cell */
+  .item.moving .row { border-left-color: var(--ink); }
+  .item.moving .row:hover { border-left-color: var(--ink); }
+  .item.ready .head { display: flex; align-items: baseline; gap: 11px; margin-bottom: 6px; }
+  .item.ready .id { font: 12px var(--mono); color: var(--ink-3); letter-spacing: .04em; }
+  .item.ready .pr { font: 600 12px var(--mono); color: var(--ink-2); }
+  .item.ready .ty { font: 11px var(--mono); color: var(--ink-5); }
+  .item.ready .ti { font: 550 18px/1.28 var(--sans); color: var(--ink); letter-spacing: -.008em; }
+  .item.ready .sub { margin-top: 7px; font: 11px var(--mono); color: var(--ink-5); }
+  .item.ready.p0 .ti, .item.ready.p1 .ti { font-weight: 600; }
+  .item.ready.p2 .ti, .item.ready.p3 .ti { font-size: 16px; font-weight: 500; }
+
+  /* blocked: flat, no elevation. the plumb line in the gutter carries the state. */
+  .item.blk::before { background: var(--brick); width: 2px; left: 8px; }
+  .item.blk.on::before { background: var(--ink); }
+  .item.blk .row {
+    padding: 7px 13px 7px 0;
+    display: grid; grid-template-columns: 76px minmax(0,1fr) auto; gap: 12px; align-items: baseline;
+  }
+  .item.blk .row:hover { background: var(--surface); }
+  .item.blk .id { font: 12px var(--mono); color: var(--ink-4); }
+  .item.blk .ti {
+    font: 500 14px/1.4 var(--sans); color: var(--ink-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .item.blk .waits { font: 11px var(--mono); color: var(--brick-ink); white-space: nowrap; }
+
+  /* closed: dense register, present but quiet */
+  .item.done .row {
+    padding: 4px 13px 4px 0; display: grid; gap: 12px; align-items: baseline;
+    grid-template-columns: 76px minmax(0,1fr) 26px 48px;
+  }
+  .item.done .row:hover { background: var(--surface); }
+  .item.done .id { font: 12px var(--mono); color: var(--ink-5); }
+  .item.done .ti {
+    font: 13px/1.5 var(--sans); color: var(--ink-5);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .item.done .row:hover .ti, .item.done.on .ti { color: var(--ink-2); }
+  .item.done .pr, .item.done .cl { font: 11px var(--mono); color: var(--ink-5); text-align: right; font-variant-numeric: tabular-nums; }
+  .item.done .ti.dropped { text-decoration: line-through; text-decoration-thickness: 1px; color: var(--ink-5); }
+
+  /* a write in flight */
+  .item.pending .row { box-shadow: inset 0 -2px 0 var(--blaze); }
+  .item.reverted .row { animation: reject 900ms ease-out 1; }
+  @keyframes reject {
+    0%, 55% { background: var(--brick-ground); }
+    100% { background: transparent; }
+  }
+
+  /* ---------- detail ---------- */
+  .detail[hidden] { display: none; }
+  .detail {
+    background: var(--surface); border: 1px solid var(--rule);
+    border-left: 2px solid var(--rule-hi); border-radius: var(--r);
+    padding: 15px 17px 18px; margin: 4px 0 14px;
+  }
+  .detail .dtitle { font: 550 16px/1.32 var(--sans); color: var(--ink); margin-bottom: 12px; max-width: 62ch; }
+  .detail .set { display: flex; gap: 0; margin-bottom: 15px; border: 1px solid var(--rule-hi); border-radius: var(--r); width: fit-content; overflow: hidden; }
+  .detail .set button {
     font: 11px var(--mono); text-transform: uppercase; letter-spacing: .1em;
-    padding: 6px 11px; cursor: pointer; border-radius: 2px;
-    border: 1px solid var(--granite-300); background: var(--paper); color: var(--granite-800);
+    padding: 7px 12px; background: none; border: 0; border-left: 1px solid var(--rule-hi);
+    color: var(--ink-4); cursor: pointer; transition: background var(--fast), color var(--fast);
   }
-  .actions button:hover { border-color: var(--blaze); color: var(--blaze-deep); }
-  .actions button:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
-  .actions button[aria-pressed="true"] { background: var(--granite-950); color: var(--paper); border-color: var(--granite-950); }
+  .detail .set button:first-child { border-left: 0; }
+  .detail .set button:hover:not([disabled]) { background: var(--surface-hi); color: var(--ink-2); }
+  .detail .set button[aria-pressed="true"] { background: var(--paper); color: var(--granite-950); }
+  .detail .set button[disabled] { opacity: .4; cursor: not-allowed; }
+  .detail .set button sup { font-size: 9px; color: var(--ink-5); margin-left: 5px; vertical-align: 4px; }
+  .detail .set button[aria-pressed="true"] sup { color: var(--granite-600); }
 
-  .feed { display: grid; gap: 9px; font: 12px/1.55 var(--mono); }
-  .ev { padding: 8px 10px; border-radius: 2px; border: 1px solid var(--paper-edge); background: var(--paper); }
-  .ev.tool { border-left: 3px solid var(--granite-400); }
-  .ev.tool b { color: var(--granite-950); font-weight: 600; }
-  .ev.tool span { color: var(--granite-600); word-break: break-all; }
-  .ev.text { border-left: 3px solid var(--blaze); font-family: var(--sans); font-size: 13px; white-space: pre-wrap; }
-  .ev.meta { color: var(--granite-500); border: 0; background: none; padding: 2px 0; }
-  .ev.err { border-left: 3px solid #a33; color: #7a2020; white-space: pre-wrap; }
+  .detail dl { display: grid; grid-template-columns: 88px minmax(0,1fr); gap: 4px 14px; font: 11.5px/1.5 var(--mono); }
+  .detail dt { color: var(--ink-5); text-transform: uppercase; letter-spacing: .09em; font-size: 10px; padding-top: 2px; }
+  .detail dd { color: var(--ink-2); word-break: break-word; }
+  .detail dd.dim { color: var(--ink-5); }
+  .detail dd.warn { color: var(--brick-ink); }
 
-  form.prompt { display: flex; gap: 9px; padding: 12px 22px;
-                border-top: 1px solid var(--paper-edge); background: var(--paper); }
-  form.prompt input {
-    flex: 1; font: 13px var(--mono); padding: 10px 12px; border-radius: 2px;
-    border: 1px solid var(--granite-300); background: var(--paper-deep); color: var(--granite-950);
+  .detail .accept { margin-top: 15px; padding-left: 11px; border-left: 2px solid var(--blaze-deep); }
+  .detail .accept p { font: 13px/1.55 var(--sans); color: var(--ink-2); max-width: 66ch; margin-top: 4px; }
+  .detail .body { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--rule); }
+  .detail .body p {
+    font: 13.5px/1.65 var(--sans); color: var(--ink-3); max-width: 68ch;
+    white-space: pre-wrap; margin-top: 4px;
   }
-  form.prompt input:focus-visible { outline: 2px solid var(--blaze); outline-offset: 1px; border-color: var(--blaze); }
-  form.prompt button {
-    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .14em;
-    padding: 0 20px; cursor: pointer; border-radius: 2px;
-    border: 1px solid var(--granite-950); background: var(--granite-950); color: var(--paper);
+
+  /* ---------- keyboard hint strip ---------- */
+  .hints {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 9px var(--gutter); border-top: 1px solid var(--rule); background: var(--ground);
+    font: 11px var(--mono); color: var(--ink-5);
   }
-  form.prompt button:disabled { opacity: .4; cursor: not-allowed; }
-  form.prompt button:focus-visible { outline: 2px solid var(--blaze); outline-offset: 2px; }
-  .empty { color: var(--granite-500); font: 12px var(--mono); padding: 10px 0; }
+  .hints span { display: inline-flex; align-items: center; gap: 6px; }
+  kbd {
+    font: 10px var(--mono); color: var(--ink-3); background: var(--surface-hi);
+    border: 1px solid var(--rule-hi); border-radius: var(--r); padding: 2px 5px; min-width: 17px;
+    text-align: center; display: inline-block;
+  }
+
+  /* ---------- agent rail ---------- */
+  aside {
+    border-left: 1px solid var(--rule); background: var(--ground);
+    display: grid; grid-template-rows: 46px 2px minmax(0,1fr) auto; overflow: hidden;
+  }
+  .railhead { display: flex; align-items: center; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--rule); }
+  .railhead .sess { font: 11px var(--mono); color: var(--ink-5); }
+  .railhead .clock { font: 11px var(--mono); color: var(--blaze-ink); font-variant-numeric: tabular-nums; }
+  .track { background: var(--rule); overflow: hidden; }
+  .track i { display: block; width: 34%; height: 100%; background: var(--blaze); transform: translateX(-100%); }
+  .track.run i { animation: sweep 1.5s linear infinite; }
+  @keyframes sweep { from { transform: translateX(-100%) } to { transform: translateX(300%) } }
+
+  .timeline { position: relative; overflow-y: auto; padding: 14px 0 18px; }
+  .timeline::before { content: ""; position: absolute; left: 76px; top: 0; bottom: 0; width: 1px; background: var(--rule); }
+  .timeline.blank::before { display: none; }
+  .ev { position: relative; padding: 5px 16px 5px 90px; min-height: 24px; }
+  .ev .ts { position: absolute; left: 14px; top: 6px; font: 10px var(--mono); color: var(--ink-5); font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .ev::before { content: ""; position: absolute; left: 73px; top: 8px; width: 7px; height: 7px; background: var(--ground); border: 1px solid var(--ink-6); }
+
+  .ev.meta { color: var(--ink-4); font: 11px var(--mono); }
+  .ev.meta .p { color: var(--ink-2); font-family: var(--sans); font-size: 12.5px; display: block; margin-top: 3px; max-width: 44ch; }
+
+  .ev.say { font: 13px/1.55 var(--sans); color: var(--ink-2); white-space: pre-wrap; max-width: 46ch; }
+  .ev.say::before { top: 12px; height: 1px; width: 9px; left: 72px; border: 0; background: var(--ink-6); }
+
+  .ev.tool .line { display: flex; align-items: baseline; gap: 9px; }
+  .ev.tool .name { font: 600 12px var(--mono); color: var(--ink); letter-spacing: .02em; }
+  .ev.tool .tag { font: 10px var(--mono); text-transform: uppercase; letter-spacing: .14em; }
+  .ev.tool .target { display: block; font: 11.5px/1.45 var(--mono); color: var(--ink-4); word-break: break-all; margin-top: 2px; max-width: 46ch; }
+  .ev.tool .why {
+    display: block; margin-top: 6px; padding: 6px 9px; border-left: 2px solid var(--brick);
+    background: var(--brick-ground); color: var(--brick-ink);
+    font: 11.5px/1.45 var(--mono); word-break: break-word; max-width: 46ch;
+  }
+  .ev.wait::before { border-color: var(--blaze); background: var(--attn-ground); animation: breathe 1.5s ease-in-out infinite; }
+  .ev.wait .tag { color: var(--blaze-ink); }
+  .ev.wait .name { color: var(--ink-2); }
+  .ev.ran::before { background: var(--moss); border-color: var(--moss); }
+  .ev.ran .tag { color: var(--moss-ink); }
+  .ev.fail::before { background: var(--brick); border-color: var(--brick); }
+  .ev.fail .tag { color: var(--brick-ink); }
+
+  .ev.sum { font: 11.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--moss-ink); }
+  .ev.sum::before { background: var(--moss); border-color: var(--moss); }
+  .ev.sum.bad { color: var(--brick-ink); }
+  .ev.sum.bad::before { background: var(--brick); border-color: var(--brick); }
+  .ev.oops { font: 11.5px/1.5 var(--mono); color: var(--brick-ink); white-space: pre-wrap; max-width: 46ch; }
+  .ev.oops::before { background: var(--brick); border-color: var(--brick); }
+
+  .blankslate { padding: 4px 16px 0 16px; }
+  .blankslate .cap { display: block; margin-bottom: 7px; }
+  .blankslate p { font: 12.5px/1.6 var(--sans); color: var(--ink-5); max-width: 40ch; }
+
+  /* ---------- composer ---------- */
+  form.composer { border-top: 1px solid var(--rule); padding: 12px 16px 13px; display: grid; gap: 9px; background: var(--ground); }
+  form.composer textarea {
+    resize: none; width: 100%; font: 12.5px/1.55 var(--mono); padding: 9px 11px;
+    background: var(--surface); color: var(--ink); border: 1px solid var(--rule-hi);
+    border-radius: var(--r);
+  }
+  form.composer textarea::placeholder { color: var(--ink-5); }
+  form.composer textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  form.composer textarea[disabled] { color: var(--ink-5); background: var(--ground); cursor: not-allowed; }
+  .cbar { display: flex; align-items: center; gap: 12px; }
+  .cbar .cap { flex: 1 1 auto; }
+  form.composer button {
+    font: 11px var(--mono); text-transform: uppercase; letter-spacing: .16em;
+    padding: 8px 18px; cursor: pointer; border-radius: var(--r);
+    background: var(--paper); color: var(--granite-950); border: 1px solid var(--paper);
+    transition: background var(--fast);
+  }
+  form.composer button:hover:not([disabled]) { background: var(--paper-deep); }
+  form.composer button[disabled] { background: none; color: var(--ink-5); border-color: var(--rule-hi); cursor: not-allowed; }
+  .refuse {
+    font: 11.5px/1.45 var(--mono); color: var(--brick-ink); background: var(--brick-ground);
+    border-left: 2px solid var(--brick); padding: 7px 9px; word-break: break-word;
+  }
+  .refuse[hidden] { display: none; }
+
+  /* ---------- shortcuts overlay ---------- */
+  .veil { position: fixed; inset: 0; background: var(--veil); display: grid; place-items: center; z-index: 20; }
+  .veil[hidden] { display: none; }
+  .sheet {
+    background: var(--surface); border: 1px solid var(--rule-hi); border-radius: var(--r);
+    padding: 22px 26px 24px; width: 420px; max-width: calc(100vw - 40px);
+  }
+  .sheet h2 { margin-bottom: 16px; }
+  .sheet dl { display: grid; grid-template-columns: 106px minmax(0,1fr); gap: 9px 16px; align-items: baseline; }
+  .sheet dt { display: flex; gap: 5px; }
+  .sheet dd { font: 12px/1.4 var(--sans); color: var(--ink-3); }
+  .sheet .close {
+    margin-top: 20px; font: 10px var(--mono); text-transform: uppercase; letter-spacing: .16em;
+    background: none; border: 1px solid var(--rule-hi); color: var(--ink-4);
+    padding: 7px 13px; border-radius: var(--r); cursor: pointer;
+  }
+  .sheet .close:hover { color: var(--ink-2); border-color: var(--ink-5); }
+
+  /* the universal selector does not reach pseudo elements, so name them too */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    .track.run i { transform: none; width: 100%; opacity: .55; }
+  }
 </style>
 </head>
 <body>
   <header>
     <span class="wordmark">cairn</span>
+    <span class="vrule"></span>
     <span class="repo" id="repo"></span>
-    <span class="spacer"></span>
-    <span class="pill" id="map"></span>
-    <span class="pill live dead" id="conn">connecting</span>
+    <span class="mapnote" id="mapnote"></span>
+    <span class="grow"></span>
+    <span class="lamp" id="agentLamp"><i></i><span id="agentWord">agent</span></span>
+    <span class="vrule"></span>
+    <span class="lamp" id="linkLamp"><i></i><span id="linkWord">connecting</span></span>
   </header>
 
   <main>
-    <div class="board" id="board"></div>
+    <div class="board">
+      <div class="ribbon" id="ribbon"></div>
+      <div class="scroll" id="scroll"></div>
+      <div class="hints">
+        <span><kbd>j</kbd><kbd>k</kbd> move</span>
+        <span><kbd>&#8629;</kbd> open</span>
+        <span><kbd>1</kbd>to<kbd>4</kbd> status</span>
+        <span><kbd>/</kbd> prompt</span>
+        <span><kbd>?</kbd> keys</span>
+      </div>
+    </div>
+
     <aside>
-      <div class="tabs" role="tablist">
-        <button role="tab" id="tab-detail" aria-selected="true" aria-controls="panel-detail">Issue</button>
-        <button role="tab" id="tab-feed" aria-selected="false" aria-controls="panel-feed">Agent</button>
+      <div class="railhead">
+        <span class="cap">agent</span>
+        <span class="sess" id="sess"></span>
+        <span class="grow"></span>
+        <span class="clock" id="clock"></span>
       </div>
-      <div class="panel detail" id="panel-detail" role="tabpanel" aria-labelledby="tab-detail">
-        <p class="empty">Select an issue.</p>
-      </div>
-      <div class="panel" id="panel-feed" role="tabpanel" aria-labelledby="tab-feed" hidden>
-        <div class="feed" id="feed"><p class="empty">No run yet.</p></div>
-      </div>
+      <div class="track" id="track"><i></i></div>
+      <div class="timeline blank" id="timeline"></div>
+      <form class="composer" id="composer">
+        <div class="refuse" id="refuse" hidden></div>
+        <textarea id="prompt" rows="2" placeholder="Hand it a feature. Watch what it actually does."></textarea>
+        <div class="cbar">
+          <span class="cap" id="chint">enter runs, shift enter breaks a line</span>
+          <button type="submit" id="runBtn">Run</button>
+        </div>
+      </form>
     </aside>
   </main>
 
-  <form class="prompt" id="prompt">
-    <input id="promptText" placeholder="Hand it a feature and watch the issues move" autocomplete="off">
-    <button type="submit" id="runBtn">Run</button>
-  </form>
+  <div class="veil" id="veil" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <h2 class="cap">keyboard</h2>
+      <dl>
+        <dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down and up the register</dd>
+        <dt><kbd>&#8595;</kbd><kbd>&#8593;</kbd></dt><dd>Same as j and k</dd>
+        <dt><kbd>&#8629;</kbd></dt><dd>Open or close the selected issue</dd>
+        <dt><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd></dt><dd>Set open, in progress, closed, dropped</dd>
+        <dt><kbd>/</kbd></dt><dd>Focus the prompt</dd>
+        <dt><kbd>esc</kbd></dt><dd>Leave the prompt, then close the detail</dd>
+        <dt><kbd>?</kbd></dt><dd>This list</dd>
+      </dl>
+      <button class="close" id="veilClose">close</button>
+    </div>
+  </div>
 
 <script>
-const LANES = [
-  ["ready", "Ready"], ["in_progress", "In progress"],
-  ["blocked", "Blocked"], ["done", "Closed"],
-];
-let state = { issues: [], selected: null, running: false };
+var API = "";
 
-const el = (id) => document.getElementById(id);
-const laneOf = (i) =>
-  (i.status === "closed" || i.status === "dropped") ? "done"
-  : i.status === "in_progress" ? "in_progress"
-  : i.blocked ? "blocked" : "ready";
+var STATUSES = ["open", "in_progress", "closed", "dropped"];
+var STATUS_WORD = { open: "open", in_progress: "in progress", closed: "closed", dropped: "dropped" };
 
-function card(issue) {
-  const b = document.createElement("button");
-  b.className = "card" + (laneOf(issue) === "done" ? " closed" : "");
-  b.setAttribute("aria-selected", String(state.selected === issue.id));
-  b.onclick = () => { state.selected = issue.id; render(); showTab("detail"); };
-  // Everything below is written with textContent. The ledger is a folder of
-  // files a person edits by hand, so it is not trusted markup.
-  const blockers = (issue.blocked_by || []).join(", ");
-  const line = (cls, text) => {
-    const s = document.createElement("span");
-    s.className = cls;
-    s.textContent = text;
-    return s;
-  };
-  const meta = document.createElement("span");
-  meta.className = "meta";
-  meta.append(line("tag p" + issue.priority, "P" + issue.priority),
-              line("tag", issue.type));
-  if (blockers) meta.append(line("tag", "waits on " + blockers));
-  b.append(line("id", issue.id), line("title", issue.title), meta);
+var state = {
+  issues: [],
+  order: [],
+  selected: null,
+  expanded: null,
+  running: false,
+  editable: true,
+  loadError: null,
+  cycles: [],
+  agent: { available: true },
+  pending: {},
+  startedAt: 0,
+  lastStamp: ""
+};
+
+var toolRows = {};
+var timer = null;
+
+function el(id) { return document.getElementById(id); }
+function make(tag, cls, text) {
+  var n = document.createElement(tag);
+  if (cls) { n.className = cls; }
+  if (text !== undefined && text !== null) { n.textContent = String(text); }
+  return n;
+}
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function stamp(d) { return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+
+function laneOf(i) {
+  if (i.status === "closed" || i.status === "dropped") { return "done"; }
+  if (i.status === "in_progress") { return "moving"; }
+  return i.blocked ? "blocked" : "ready";
+}
+function priorityRank(i) { return typeof i.priority === "number" ? i.priority : 9; }
+
+/* ---------------- ribbon ---------------- */
+
+function renderRibbon() {
+  var counts = { ready: 0, moving: 0, blocked: 0, done: 0 };
+  state.issues.forEach(function (i) { counts[laneOf(i)] += 1; });
+  var spec = [
+    ["ready", "ready", counts.ready > 0 ? "hot" : ""],
+    ["in progress", "moving", counts.moving > 0 ? "live" : ""],
+    ["blocked", "blocked", counts.blocked > 0 ? "bad" : ""],
+    ["closed", "done", counts.done > 0 ? "inert" : ""]
+  ];
+  var box = el("ribbon");
+  box.textContent = "";
+  spec.forEach(function (s) {
+    var cell = make("div", "cell " + s[2]);
+    cell.appendChild(make("span", "n num", counts[s[1]]));
+    cell.appendChild(make("span", "l cap", s[0]));
+    box.appendChild(cell);
+  });
+}
+
+/* ---------------- board ---------------- */
+
+function bandHead(word, count) {
+  var h = make("h2", "cap");
+  h.appendChild(make("span", "k", word));
+  h.appendChild(make("span", "c num", count));
+  return h;
+}
+
+function readyRow(issue) {
+  var b = make("button", "row");
+  var head = make("div", "head");
+  head.appendChild(make("span", "id", issue.id));
+  head.appendChild(make("span", "pr", "P" + issue.priority));
+  head.appendChild(make("span", "ty", issue.type || ""));
+  b.appendChild(head);
+  b.appendChild(make("div", "ti", issue.title));
+  var bits = [];
+  if (issue.feature) { bits.push(issue.feature); }
+  if (issue.assignee) { bits.push("assigned " + issue.assignee); }
+  if (issue.files && issue.files.length) { bits.push(issue.files.join("  ")); }
+  if (bits.length) { b.appendChild(make("div", "sub", bits.join("     "))); }
   return b;
 }
 
-function render() {
-  const board = el("board");
-  board.textContent = "";
-  for (const [key, label] of LANES) {
-    const items = state.issues.filter((i) => laneOf(i) === key);
-    if (!items.length) continue;
-    const lane = document.createElement("section");
-    lane.className = "lane";
-    lane.innerHTML = `<h2>${label} <span class="count">${items.length}</span></h2>`;
-    const cards = document.createElement("div");
-    cards.className = "cards";
-    items.forEach((i) => cards.appendChild(card(i)));
-    lane.appendChild(cards);
-    board.appendChild(lane);
-  }
-  if (!state.issues.length) board.innerHTML = '<p class="empty">No issues yet.</p>';
-  renderDetail();
+function blockedRow(issue) {
+  var b = make("button", "row");
+  b.appendChild(make("span", "id", issue.id));
+  b.appendChild(make("span", "ti", issue.title));
+  b.appendChild(make("span", "waits", "waits on " + (issue.blocked_by || []).join(" ")));
+  return b;
 }
 
-function renderDetail() {
-  const panel = el("panel-detail");
-  const issue = state.issues.find((i) => i.id === state.selected);
-  if (!issue) { panel.innerHTML = '<p class="empty">Select an issue.</p>'; return; }
-  panel.textContent = "";
-  const head = document.createElement("div");
-  const idLine = document.createElement("span");
-  idLine.className = "id";
-  idLine.textContent = issue.id;
-  const heading = document.createElement("h3");
-  heading.textContent = issue.title;
-  head.append(idLine, heading);
-  panel.appendChild(head);
+function doneRow(issue) {
+  var b = make("button", "row");
+  b.appendChild(make("span", "id", issue.id));
+  var t = make("span", "ti" + (issue.status === "dropped" ? " ti dropped" : ""), issue.title);
+  if (issue.status === "dropped") { t.className = "ti dropped"; }
+  b.appendChild(t);
+  b.appendChild(make("span", "pr num", "P" + issue.priority));
+  b.appendChild(make("span", "cl num", (issue.closed || "").slice(5)));
+  return b;
+}
 
-  const actions = document.createElement("div");
-  actions.className = "actions";
-  ["open", "in_progress", "closed", "dropped"].forEach((s) => {
-    const b = document.createElement("button");
-    b.textContent = s.replace("_", " ");
-    b.setAttribute("aria-pressed", String(issue.status === s));
-    b.onclick = () => setStatus(issue.id, s);
-    actions.appendChild(b);
+function detailPanel(issue, isCard) {
+  var d = make("div", "detail");
+  /* a card already shows the title at full size, so do not repeat it */
+  if (!isCard) { d.appendChild(make("div", "dtitle", issue.title)); }
+
+  var set = make("div", "set");
+  STATUSES.forEach(function (s, idx) {
+    var btn = make("button", null, STATUS_WORD[s]);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(issue.status === s));
+    btn.appendChild(make("sup", null, String(idx + 1)));
+    if (!state.editable) { btn.disabled = true; }
+    btn.onclick = function (e) { e.stopPropagation(); setStatus(issue.id, s); };
+    set.appendChild(btn);
   });
-  panel.appendChild(actions);
+  d.appendChild(set);
 
-  const dl = document.createElement("dl");
-  const rows = [
-    ["status", issue.blocked && issue.status === "open" ? "open, blocked" : issue.status],
-    ["priority", "P" + issue.priority], ["type", issue.type],
-    ["feature", issue.feature || "none"],
-    ["waits on", (issue.blocked_by || []).join(", ") || "nothing"],
-    ["blocks", (issue.blocks || []).join(", ") || "nothing"],
-    ["files", (issue.files || []).join(", ") || "none"],
-    ["acceptance", issue.acceptance || "none"],
-    ["path", issue.path],
+  if (!state.editable) {
+    d.appendChild(make("div", "note", "ledger is read only: server allow is " + state.allow));
+  }
+
+  var dl = make("dl");
+  var rows = [
+    ["status", issue.blocked && issue.status === "open" ? "open, blocked" : STATUS_WORD[issue.status] || issue.status, issue.blocked ? "warn" : ""],
+    ["priority", "P" + issue.priority, ""],
+    ["type", issue.type || "none", issue.type ? "" : "dim"],
+    ["feature", issue.feature || "none", issue.feature ? "" : "dim"],
+    ["waits on", (issue.blocked_by || []).join("  ") || "nothing", (issue.blocked_by || []).length ? "warn" : "dim"],
+    ["blocks", (issue.blocks || []).join("  ") || "nothing", (issue.blocks || []).length ? "" : "dim"],
+    ["files", (issue.files || []).join("  ") || "none", (issue.files || []).length ? "" : "dim"],
+    ["assignee", issue.assignee || "nobody", issue.assignee ? "" : "dim"],
+    ["created", issue.created || "unknown", ""],
+    ["closed", issue.closed || "not yet", issue.closed ? "" : "dim"],
+    ["path", issue.path || "", "dim"]
   ];
-  for (const [k, v] of rows) {
-    const dt = document.createElement("dt"); dt.textContent = k;
-    const dd = document.createElement("dd"); dd.textContent = v;
-    dl.append(dt, dd);
-  }
-  panel.appendChild(dl);
-
-  if (issue.body && issue.body.trim()) {
-    const pre = document.createElement("pre");
-    pre.textContent = issue.body.trim();
-    panel.appendChild(pre);
-  }
-}
-
-async function setStatus(id, status) {
-  const res = await fetch(`/api/issues/${id}`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ field: "status", value: status }),
+  rows.forEach(function (r) {
+    dl.appendChild(make("dt", null, r[0]));
+    dl.appendChild(make("dd", r[2], r[1]));
   });
-  if (!res.ok) pushEvent({ kind: "error", text: await res.text() });
-  await load();
+  d.appendChild(dl);
+
+  if (issue.acceptance) {
+    var acc = make("div", "accept");
+    acc.appendChild(make("div", "cap", "acceptance"));
+    acc.appendChild(make("p", null, issue.acceptance));
+    d.appendChild(acc);
+  }
+  if (issue.body && issue.body.trim()) {
+    var body = make("div", "body");
+    body.appendChild(make("div", "cap", "notes"));
+    body.appendChild(make("p", null, issue.body.trim()));
+    d.appendChild(body);
+  }
+  return d;
 }
 
-async function load() {
-  const res = await fetch("/api/issues");
-  const data = await res.json();
-  state.issues = data.issues;
-  el("repo").textContent = data.repo || "";
-  const map = el("map");
-  map.textContent = data.map.note.replace(/^map: /, "map ");
-  map.className = "pill" + (data.map.stale ? " warn" : "");
-  if (!data.agent.available) {
-    el("promptText").disabled = true;
-    el("runBtn").disabled = true;
-    el("promptText").placeholder = data.agent.reason;
+function mountItem(issue, kind, host) {
+  var wrap = make("div", "item " + kind + " p" + issue.priority);
+  if (state.selected === issue.id) { wrap.classList.add("on"); }
+  if (state.pending[issue.id]) { wrap.classList.add("pending"); }
+  var card = kind.indexOf("ready") === 0;
+  var row = card ? readyRow(issue) : (kind === "blk" ? blockedRow(issue) : doneRow(issue));
+  row.setAttribute("aria-expanded", String(state.expanded === issue.id));
+  row.setAttribute("aria-label", issue.id + " " + issue.title);
+  row.onclick = function () {
+    state.selected = issue.id;
+    state.expanded = state.expanded === issue.id ? null : issue.id;
+    render();
+    focusSelected();
+  };
+  wrap.appendChild(row);
+  if (state.expanded === issue.id) { wrap.appendChild(detailPanel(issue, card)); }
+  host.appendChild(wrap);
+  return wrap;
+}
+
+function band(bandClass, word, items, itemKind, host, emptyNode) {
+  if (!items.length && !emptyNode) { return; }
+  var sec = make("section", "band " + bandClass);
+  sec.appendChild(bandHead(word, items.length));
+  sec.appendChild(make("div", "hairline"));
+  host.appendChild(sec);
+  if (!items.length) { sec.appendChild(emptyNode); return; }
+  items.forEach(function (i) {
+    state.order.push(i.id);
+    mountItem(i, itemKind, sec);
+  });
+}
+
+function render() {
+  renderRibbon();
+  var host = el("scroll");
+  host.textContent = "";
+  state.order = [];
+
+  if (state.loadError) {
+    var bad = make("div", "note bad");
+    bad.appendChild(make("b", null, "cannot read the ledger"));
+    bad.appendChild(make("span", null, state.loadError));
+    var retry = make("span", "sub", "the server at /api/issues did not answer. it will retry when the stream reconnects.");
+    bad.appendChild(retry);
+    host.appendChild(bad);
+    return;
   }
+
+  if (state.cycles && state.cycles.length) {
+    var cyc = make("div", "note bad banner");
+    cyc.appendChild(make("b", null, "dependency cycle"));
+    cyc.appendChild(make("span", null, state.cycles.map(function (c) {
+      return Array.isArray(c) ? c.join(" to ") : String(c);
+    }).join("     ")));
+    host.appendChild(cyc);
+  }
+
+  if (!state.issues.length) {
+    var none = make("div", "note");
+    none.appendChild(make("span", null, "the ledger is empty"));
+    none.appendChild(make("span", "sub", "run cairn new to file the first issue, or hand a feature to the agent below."));
+    host.appendChild(none);
+    return;
+  }
+
+  var lanes = { ready: [], moving: [], blocked: [], done: [] };
+  state.issues.forEach(function (i) { lanes[laneOf(i)].push(i); });
+
+  var byPriority = function (a, b) {
+    var d = priorityRank(a) - priorityRank(b);
+    return d !== 0 ? d : (a.id < b.id ? -1 : 1);
+  };
+  lanes.ready.sort(byPriority);
+  lanes.moving.sort(byPriority);
+  lanes.blocked.sort(byPriority);
+  lanes.done.sort(function (a, b) {
+    var ca = a.closed || "", cb = b.closed || "";
+    if (ca !== cb) { return ca < cb ? 1 : -1; }
+    return a.id < b.id ? 1 : -1;
+  });
+
+  band("moving", "in progress", lanes.moving, "ready moving", host);
+
+  var emptyReady = make("div", "note");
+  emptyReady.appendChild(make("span", null, "nothing is ready"));
+  emptyReady.appendChild(make("span", "sub", "every open issue is blocked or already moving. clear a blocker, or file the next one."));
+  band("ready", "ready", lanes.ready, "ready", host, emptyReady);
+
+  band("blocked", "blocked", lanes.blocked, "blk", host);
+  band("done", "closed", lanes.done, "done", host);
+}
+
+function focusSelected() {
+  var idx = state.order.indexOf(state.selected);
+  if (idx < 0) { return; }
+  var rows = el("scroll").querySelectorAll(".item .row");
+  var node = rows[idx];
+  if (node) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: "nearest" }); }
+}
+
+/* ---------------- writes ---------------- */
+
+function setStatus(id, status) {
+  if (!state.editable) {
+    pushEvent({ kind: "error", text: "the server refuses edits: allow is " + state.allow });
+    return;
+  }
+  var issue = null;
+  state.issues.forEach(function (i) { if (i.id === id) { issue = i; } });
+  if (!issue || issue.status === status) { return; }
+
+  var before = issue.status;
+  var beforeClosed = issue.closed;
+  issue.status = status;
+  if (status === "closed" || status === "dropped") {
+    if (!issue.closed) { issue.closed = new Date().toISOString().slice(0, 10); }
+  } else {
+    issue.closed = null;
+  }
+  state.pending[id] = true;
   render();
+
+  fetch(API + "/api/issues/" + encodeURIComponent(id), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ field: "status", value: status })
+  }).then(function (res) {
+    if (res.ok) { return null; }
+    return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+  }).then(function () {
+    delete state.pending[id];
+    return load();
+  }).catch(function (err) {
+    delete state.pending[id];
+    issue.status = before;
+    issue.closed = beforeClosed;
+    pushEvent({ kind: "error", text: "rejected: " + id + " stays " + STATUS_WORD[before] + ". " + err.message });
+    render();
+    var idx = state.order.indexOf(id);
+    var rows = el("scroll").querySelectorAll(".item");
+    if (rows[idx]) { rows[idx].classList.add("reverted"); }
+  });
 }
 
-function showTab(which) {
-  for (const name of ["detail", "feed"]) {
-    el("tab-" + name).setAttribute("aria-selected", String(name === which));
-    el("panel-" + name).hidden = name !== which;
+function load() {
+  return fetch(API + "/api/issues").then(function (res) {
+    if (!res.ok) { throw new Error("server said " + res.status); }
+    return res.json();
+  }).then(function (data) {
+    state.loadError = null;
+    state.issues = data.issues || [];
+    state.cycles = data.cycles || [];
+    state.allow = data.allow;
+    state.editable = data.allow === "edits";
+    state.agent = data.agent || { available: false };
+    el("repo").textContent = data.repo || "";
+    var note = el("mapnote");
+    note.textContent = (data.map && data.map.note) ? data.map.note : "";
+    note.className = "mapnote" + (data.map && data.map.stale ? " stale" : "");
+    paintAgentLamp();
+    render();
+  }).catch(function (err) {
+    state.loadError = err.message;
+    render();
+  });
+}
+
+/* ---------------- agent lamp and clock ---------------- */
+
+function paintAgentLamp() {
+  var lamp = el("agentLamp"), word = el("agentWord");
+  var box = el("prompt"), btn = el("runBtn");
+  if (!state.agent.available) {
+    lamp.className = "lamp bad";
+    word.textContent = "agent unavailable";
+    box.disabled = true; btn.disabled = true;
+    box.placeholder = state.agent.reason || "no agent on PATH";
+    el("chint").textContent = "the prompt is disabled until an agent is available";
+    return;
+  }
+  box.disabled = false;
+  btn.disabled = state.running;
+  if (state.running) {
+    lamp.className = "lamp work";
+    word.textContent = "working";
+  } else {
+    lamp.className = "lamp on";
+    word.textContent = "agent idle";
   }
 }
-el("tab-detail").onclick = () => showTab("detail");
-el("tab-feed").onclick = () => showTab("feed");
+
+function tickClock() {
+  if (!state.running) { el("clock").textContent = ""; return; }
+  var s = Math.round((Date.now() - state.startedAt) / 1000);
+  el("clock").textContent = Math.floor(s / 60) + ":" + pad(s % 60);
+}
+
+/* ---------------- timeline ---------------- */
+
+function atBottom() {
+  var t = el("timeline");
+  return t.scrollHeight - t.scrollTop - t.clientHeight < 40;
+}
+function appendEv(node) {
+  var t = el("timeline");
+  var stick = atBottom();
+  var blank = t.querySelector(".blankslate");
+  if (blank) { blank.remove(); t.classList.remove("blank"); }
+  t.appendChild(node);
+  if (stick) { t.scrollTop = t.scrollHeight; }
+}
+/* a timeline prints the clock when the clock changes, not on every row */
+function withStamp(node) {
+  var now = stamp(new Date());
+  if (now !== state.lastStamp) {
+    state.lastStamp = now;
+    node.appendChild(make("span", "ts num", now));
+  }
+  return node;
+}
+
+function toolEv(ev) {
+  var node = make("div", "ev tool wait");
+  var line = make("div", "line");
+  line.appendChild(make("span", "name", ev.tool || "tool"));
+  var tag = make("span", "tag", "pending");
+  line.appendChild(tag);
+  node.appendChild(line);
+  if (ev.target) { node.appendChild(make("span", "target", ev.target)); }
+  withStamp(node);
+  if (ev.id) { toolRows[ev.id] = { node: node, tag: tag }; }
+  return node;
+}
+
+function applyOutcome(ev) {
+  var hit = ev.id ? toolRows[ev.id] : null;
+  if (!hit) {
+    var orphan = make("div", "ev oops", (ev.failed ? "outcome failed: " : "outcome ok: ") + (ev.detail || "no matching call"));
+    appendEv(withStamp(orphan));
+    return;
+  }
+  hit.node.classList.remove("wait");
+  hit.node.classList.add(ev.failed ? "fail" : "ran");
+  hit.tag.textContent = ev.failed ? "failed" : "ran";
+  if (ev.failed && ev.detail) {
+    hit.node.appendChild(make("span", "why", ev.detail));
+  }
+  if (atBottom()) { el("timeline").scrollTop = el("timeline").scrollHeight; }
+}
 
 function pushEvent(ev) {
-  const feed = el("feed");
-  const empty = feed.querySelector(".empty");
-  if (empty) empty.remove();
-  const node = document.createElement("div");
-  if (ev.kind === "tool") {
-    node.className = "ev tool";
-    node.innerHTML = "<b></b> <span></span>";
-    node.querySelector("b").textContent = ev.tool;
-    node.querySelector("span").textContent = ev.target || "";
-  } else if (ev.kind === "text") {
-    node.className = "ev text"; node.textContent = ev.text;
-  } else if (ev.kind === "error") {
-    node.className = "ev err"; node.textContent = ev.text;
-  } else if (ev.kind === "result") {
-    node.className = "ev meta";
-    const cost = ev.cost != null ? `$${ev.cost.toFixed(4)}` : "";
-    node.textContent = `done. ${ev.turns} turns, ${Math.round((ev.ms || 0) / 1000)}s, ${cost}`;
+  if (!ev || !ev.kind) { return; }
+  if (ev.kind === "tool") { appendEv(toolEv(ev)); return; }
+  if (ev.kind === "outcome") { applyOutcome(ev); return; }
+
+  var node;
+  if (ev.kind === "text") {
+    if (!ev.text || !ev.text.trim()) { return; }
+    node = make("div", "ev say", ev.text.trim());
   } else if (ev.kind === "start") {
-    node.className = "ev meta"; node.textContent = "running: " + ev.prompt;
+    node = make("div", "ev meta", "run opened");
+    node.appendChild(make("span", "p", ev.prompt || ""));
   } else if (ev.kind === "session") {
-    node.className = "ev meta"; node.textContent = "session " + ev.session.slice(0, 8);
+    el("sess").textContent = "session " + String(ev.session || "").slice(0, 8);
+    return;
+  } else if (ev.kind === "result") {
+    var parts = [
+      (ev.turns != null ? ev.turns + " turns" : ""),
+      (ev.ms != null ? (ev.ms / 1000).toFixed(1) + "s" : ""),
+      (ev.cost != null ? "$" + Number(ev.cost).toFixed(3) : "")
+    ].filter(Boolean);
+    node = make("div", "ev sum" + (ev.error ? " bad" : ""),
+      (ev.error ? "finished with an error" : "finished clean") + "     " + parts.join("     "));
   } else if (ev.kind === "end") {
-    node.className = "ev meta"; node.textContent = "agent finished";
-  } else { return; }
-  feed.appendChild(node);
-  feed.parentElement.scrollTop = feed.parentElement.scrollHeight;
+    node = make("div", "ev meta", "run closed" + (ev.code ? ", exit " + ev.code : ""));
+  } else if (ev.kind === "error") {
+    node = make("div", "ev oops", ev.text || "unknown error");
+  } else {
+    return;
+  }
+  appendEv(withStamp(node));
 }
 
-const stream = new EventSource("/events");
-stream.onopen = () => { el("conn").className = "pill live"; el("conn").textContent = "live"; };
-stream.onerror = () => { el("conn").className = "pill live dead"; el("conn").textContent = "reconnecting"; };
-stream.addEventListener("ledger", load);
-stream.addEventListener("agent", (e) => {
-  const data = JSON.parse(e.data);
-  if (data.kind === "batch") data.items.forEach(pushEvent);
-  else pushEvent(data);
-  if (data.kind === "start") { state.running = true; el("runBtn").disabled = true; showTab("feed"); }
-  if (data.kind === "end") { state.running = false; el("runBtn").disabled = false; }
+function blankTimeline() {
+  var t = el("timeline");
+  t.textContent = "";
+  t.classList.add("blank");
+  var b = make("div", "blankslate");
+  b.appendChild(make("span", "cap", "no run yet"));
+  b.appendChild(make("p", null,
+    "Every tool the agent asks for lands here as a pending row, then turns green when it really ran or red when it was refused. The board updates underneath as issues move."));
+  t.appendChild(b);
+}
+
+/* ---------------- stream ---------------- */
+
+function connect() {
+  var stream = new EventSource(API + "/events");
+  stream.onopen = function () {
+    el("linkLamp").className = "lamp on";
+    el("linkWord").textContent = "live";
+    if (state.loadError) { load(); }
+  };
+  stream.onerror = function () {
+    el("linkLamp").className = "lamp bad";
+    el("linkWord").textContent = "reconnecting";
+  };
+  stream.addEventListener("ledger", function () { load(); });
+  stream.addEventListener("agent", function (e) {
+    var data;
+    try { data = JSON.parse(e.data); } catch (err) { return; }
+    handleAgent(data);
+  });
+}
+
+function handleAgent(data) {
+  if (data.kind === "start") {
+    state.running = true;
+    state.startedAt = Date.now();
+    toolRows = {};
+    state.lastStamp = "";
+    el("sess").textContent = "";
+    el("track").classList.add("run");
+    el("refuse").hidden = true;
+    paintAgentLamp();
+    if (timer) { clearInterval(timer); }
+    timer = setInterval(tickClock, 1000);
+    tickClock();
+  }
+  if (data.kind === "batch") {
+    (data.items || []).forEach(pushEvent);
+  } else {
+    pushEvent(data);
+  }
+  if (data.kind === "end") {
+    state.running = false;
+    el("track").classList.remove("run");
+    if (timer) { clearInterval(timer); timer = null; }
+    el("clock").textContent = "";
+    paintAgentLamp();
+    load();
+  }
+}
+
+/* ---------------- prompt ---------------- */
+
+function submitPrompt() {
+  var box = el("prompt");
+  var text = box.value.trim();
+  if (!text || state.running || box.disabled) { return; }
+  el("refuse").hidden = true;
+  fetch(API + "/run", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: text })
+  }).then(function (res) {
+    if (res.ok) { box.value = ""; return null; }
+    return res.text().then(function (t) { throw new Error(t || ("server said " + res.status)); });
+  }).catch(function (err) {
+    var r = el("refuse");
+    r.textContent = err.message;
+    r.hidden = false;
+    pushEvent({ kind: "error", text: err.message });
+  });
+}
+
+el("composer").onsubmit = function (e) { e.preventDefault(); submitPrompt(); };
+el("prompt").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitPrompt(); }
 });
 
-el("prompt").onsubmit = async (e) => {
-  e.preventDefault();
-  const text = el("promptText").value.trim();
-  if (!text || state.running) return;
-  el("promptText").value = "";
-  const res = await fetch("/run", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ prompt: text }),
-  });
-  if (!res.ok) pushEvent({ kind: "error", text: await res.text() });
-};
+/* ---------------- keyboard ---------------- */
 
+function typing(t) {
+  if (!t) { return false; }
+  var tag = t.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t.isContentEditable;
+}
+
+function move(step) {
+  if (!state.order.length) { return; }
+  var idx = state.order.indexOf(state.selected);
+  idx = idx < 0 ? (step > 0 ? 0 : state.order.length - 1) : idx + step;
+  if (idx < 0) { idx = 0; }
+  if (idx > state.order.length - 1) { idx = state.order.length - 1; }
+  state.selected = state.order[idx];
+  render();
+  focusSelected();
+}
+
+function openSheet(on) {
+  el("veil").hidden = !on;
+  if (on) { el("veilClose").focus(); }
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) { return; }
+
+  if (e.key === "Escape") {
+    if (!el("veil").hidden) { openSheet(false); return; }
+    if (typing(e.target)) { e.target.blur(); return; }
+    if (state.expanded) { state.expanded = null; render(); focusSelected(); return; }
+    return;
+  }
+  if (typing(e.target)) { return; }
+
+  if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(1); return; }
+  if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(-1); return; }
+  if (e.key === "Enter") {
+    if (!state.selected) { return; }
+    e.preventDefault();
+    state.expanded = state.expanded === state.selected ? null : state.selected;
+    render();
+    focusSelected();
+    return;
+  }
+  if (e.key === "/") { e.preventDefault(); el("prompt").focus(); return; }
+  if (e.key === "?") { e.preventDefault(); openSheet(el("veil").hidden); return; }
+  if (e.key >= "1" && e.key <= "4") {
+    if (!state.selected) { return; }
+    e.preventDefault();
+    setStatus(state.selected, STATUSES[Number(e.key) - 1]);
+  }
+});
+
+el("veilClose").onclick = function () { openSheet(false); };
+el("veil").onclick = function (e) { if (e.target === el("veil")) { openSheet(false); } };
+
+blankTimeline();
 load();
+connect();
 </script>
 </body>
 </html>
@@ -1483,8 +2369,8 @@ def build_parser():
     server.add_argument("--open", action="store_true", help="open a browser window")
     server.add_argument("--allow", choices=("ask", "edits", "all"), default="edits",
                         help="what a run may do without you: ask denies anything "
-                             "needing approval, edits lets it write files, all "
-                             "removes every gate")
+                             "needing approval, edits allows file writes plus the "
+                             "cairn CLI and read-only git, all removes every gate")
 
     new = sub("new", "Create an issue with the next CN id.", cmd_new)
     new.add_argument("title", help="one imperative line, under 80 characters")
