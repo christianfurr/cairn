@@ -75,10 +75,16 @@ class WriteRejectionTests(CairnTestCase):
                 cairn_impl.reject_unwritable("acceptance", value, "probe")
 
     def test_the_guard_runs_on_every_field_new_writes(self):
+        # --body is not a frontmatter field, so a leading @ is fine there.
+        # Every case supplies --acceptance because new now requires one, which
+        # would otherwise mask the rejection this test is about.
         for flag in ("--acceptance", "--feature", "--body"):
             with self.subTest(flag=flag):
                 expect = 1 if flag != "--body" else 0
-                done = self.cairn("new", "Guarded", flag, "@nope", expect=expect)
+                args = ["new", "Guarded", flag, "@nope"]
+                if flag != "--acceptance":
+                    args += ["--acceptance", "It works."]
+                done = self.cairn(*args, expect=expect)
                 if expect == 1:
                     self.assertIn("YAML syntax", done.stderr)
         self.assertEqual([p.name for p in sorted(self.issues.glob("*.md"))],

@@ -428,10 +428,6 @@ def cmd_init(args):
 
 def cmd_new(args):
     root = find_root()
-    if not (args.acceptance or "").strip():
-        raise CairnError("new: no --acceptance; an issue nobody can verify is not an "
-                         "issue, so give one testable sentence saying what will be true "
-                         "when it is done")
     directory = issues_dir(root)
     key = next_id(directory)
     values = {
@@ -444,6 +440,12 @@ def cmd_new(args):
     }
     for field, value in values.items():
         reject_unwritable(field, value, "new")
+    # After the field guard on purpose: a malformed value is a more specific
+    # complaint than a missing one, so report that first.
+    if not (args.acceptance or "").strip():
+        raise CairnError("new: no --acceptance; an issue nobody can verify is not an "
+                         "issue, so give one testable sentence saying what will be true "
+                         "when it is done")
     body = "\n%s\n" % args.body.strip() if args.body else "\n"
     doc = Doc(directory / ("%s-%s.md" % (key, slugify(args.title))),
               list(ISSUE_ORDER), values, {}, body)
