@@ -123,6 +123,30 @@ def format_field(key, value):
     return "%s: %s" % (key, value)
 
 
+def reject_unwritable(key, value, operation):
+    """Refuse a value the parser could not read back.
+
+    Without this a single bad character reaches the file and every later command
+    fails on it, so the whole repo is unreadable until someone hand-edits it.
+    """
+    if isinstance(value, list):
+        for item in value:
+            if BANNED_IN_LIST.intersection(item):
+                raise CairnError("%s: %s entry %r contains a bracket or quote, which the "
+                                 "[A, B] list format cannot store; describe that path in "
+                                 "the issue body instead" % (operation, key, item))
+        return
+    if not isinstance(value, str):
+        return
+    if "\n" in value:
+        raise CairnError("%s: %s value %r spans more than one line; a frontmatter field "
+                         "holds one line, so pass a single line" % (operation, key, value))
+    if value and value[0] in UNSUPPORTED_STARTS:
+        raise CairnError("%s: %s value %r starts with %r, which cairn would read back as "
+                         "YAML syntax; start the value with a letter or a digit"
+                         % (operation, key, value, value[0]))
+
+
 def parse_value(key, text, path, lineno):
     where = "read %s line %d" % (path, lineno)
     if key in LIST_FIELDS:
@@ -402,6 +426,8 @@ def cmd_new(args):
         "files": split_csv(args.files), "acceptance": args.acceptance,
         "assignee": None, "created": today(), "closed": None,
     }
+    for field, value in values.items():
+        reject_unwritable(field, value, "new")
     body = "\n%s\n" % args.body.strip() if args.body else "\n"
     doc = Doc(directory / ("%s-%s.md" % (key, slugify(args.title))),
               list(ISSUE_ORDER), values, {}, body)
@@ -450,6 +476,7 @@ def cmd_start(args):
     if not name:
         raise CairnError("start %s: git config user.name is unset; set it with "
                          "git config user.name 'Your Name'" % doc.get("id"))
+    reject_unwritable("assignee", name, "start %s" % doc.get("id"))
     doc.set("status", "in_progress")
     doc.set("assignee", name)
     save(doc)
