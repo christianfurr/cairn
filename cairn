@@ -698,12 +698,17 @@ def cmd_check(args):
         problems.append("cycle: %s; break one edge with cairn dep --remove"
                         % " -> ".join(chain))
     note, stale = map_freshness(root)
-    print(note)
+    # A stale map is a problem, so it belongs in the count. Reporting it
+    # separately let the summary say zero while the exit code said otherwise.
+    if stale:
+        problems.insert(0, note)
+    else:
+        print(note)
     for line in problems:
         print(line)
     print("check: %s in %s" % (plural(len(problems), "problem"),
                                plural(len(docs), "issue")))
-    return 1 if problems or stale else 0
+    return 1 if problems else 0
 
 
 def build_parser():
