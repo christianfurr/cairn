@@ -2,6 +2,7 @@ const LINKS = [
   { href: "#what-a-cairn-is", label: "Definition" },
   { href: "#what-it-stores", label: "Storage" },
   { href: "#install", label: "Install" },
+  { href: "#roadmap", label: "Roadmap" },
 ];
 
 export function SiteHeader() {

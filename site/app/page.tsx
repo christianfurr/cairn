@@ -7,6 +7,7 @@ import { TheProblem } from "./sections/the-problem";
 import { ThePromise } from "./sections/the-promise";
 import { WhatACairnIs } from "./sections/what-a-cairn-is";
 import { WhatItStores } from "./sections/what-it-stores";
+import { WhatsNotBuilt } from "./sections/whats-not-built";
 
 export default function Page() {
   return (
@@ -30,6 +31,7 @@ export default function Page() {
             <WhatItStores />
             <ThePromise />
             <Install />
+            <WhatsNotBuilt />
           </main>
 
           {/* The marker beside the path. One stone per section, stacked on

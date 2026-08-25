@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cairn banner</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #edece7;
+    --paper-edge: #e2e0d9;
+    --granite-950: #14171a;
+    --granite-700: #3d454d;
+    --granite-600: #4e5862;
+    --granite-500: #6b757f;
+    --blaze: #c2703a;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    width: 1280px; height: 640px;
+    background: var(--paper);
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    color: var(--granite-950);
+    display: grid;
+    grid-template-columns: 1fr 380px;
+    align-items: center;
+    overflow: hidden;
+    position: relative;
+  }
+  body::before {
+    content: ""; position: absolute; inset: 0;
+    background-image: radial-gradient(var(--paper-edge) 1px, transparent 1px);
+    background-size: 4px 4px;
+    opacity: .55;
+  }
+  .left { padding: 0 0 0 84px; position: relative; }
+  .eyebrow {
+    font-size: 15px; letter-spacing: .34em; text-transform: uppercase;
+    color: var(--blaze); margin-bottom: 26px;
+  }
+  h1 {
+    font-family: Anton, "Arial Narrow", sans-serif;
+    font-size: 208px; line-height: .82; letter-spacing: .014em;
+    color: var(--granite-950);
+  }
+  /* Anton sets rn tight enough to read as m. Open that one pair only. */
+  h1 .rn { letter-spacing: .05em; }
+  .rule { width: 96px; height: 3px; background: var(--blaze); margin: 34px 0 26px; }
+  .lede {
+    font-size: 20px; line-height: 1.5; color: var(--granite-700);
+    max-width: 620px; font-weight: 500;
+  }
+  .spec {
+    margin-top: 22px; font-size: 15.5px; color: var(--granite-500); line-height: 1.7;
+  }
+  .stack {
+    position: relative; height: 100%;
+    display: flex; flex-direction: column; justify-content: center;
+    align-items: center; gap: 13px; padding-right: 64px;
+  }
+  .stone {
+    background: linear-gradient(168deg, var(--granite-600), var(--granite-950));
+    box-shadow: 0 2px 0 rgba(20,23,26,.07);
+  }
+  .s1 { width: 74px;  height: 30px; border-radius: 46% 54% 52% 48% / 58% 62% 38% 42%; }
+  .s2 { width: 124px; height: 40px; border-radius: 52% 48% 46% 54% / 56% 44% 56% 44%; }
+  .s3 { width: 168px; height: 50px; border-radius: 46% 54% 50% 50% / 48% 52% 48% 52%; }
+  .s4 { width: 206px; height: 58px; border-radius: 50% 50% 47% 53% / 52% 48% 52% 48%; }
+  .s5 { width: 244px; height: 66px; border-radius: 48% 52% 51% 49% / 50% 50% 50% 50%; }
+  .cap { background: var(--blaze); }
+</style>
+</head>
+<body>
+  <div class="left">
+    <div class="eyebrow">Trailhead</div>
+    <h1>cai<span class="rn">r</span>n</h1>
+    <div class="rule"></div>
+    <p class="lede">
+      An issue tracker and project context store for AI coding agents.
+      Issues, a repo map, PRDs, and reviews as plain markdown in your repo.
+    </p>
+    <p class="spec">
+      Single file Python CLI. No dependencies. No database. No daemon.<br>
+      Delete the tool and your data is still there.
+    </p>
+  </div>
+  <div class="stack">
+    <div class="stone cap s1"></div>
+    <div class="stone s2"></div>
+    <div class="stone s3"></div>
+    <div class="stone s4"></div>
+    <div class="stone s5"></div>
+  </div>
+</body>
+</html>
