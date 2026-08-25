@@ -59,10 +59,6 @@ class WriteRejectionTests(CairnTestCase):
         self.assertEqual([p.name for p in sorted(self.issues.glob("*.md"))],
                          ["CN-001-alpha.md", "CN-002-beta.md"])
 
-    def test_a_rejected_new_leaves_no_temp_file(self):
-        self.cairn("new", "Bad", "--acceptance", "@nope", expect=1)
-        self.assertEqual(self.temp_leftovers(), [])
-
     def test_start_refuses_an_unwritable_git_user_name(self):
         self.write_issue("CN-001-alpha.md", issue_text())
         before = self.read(self.issue_path("CN-001"))

@@ -60,9 +60,9 @@ class IdDerivationTests(CairnTestCase):
         self.write_issue("CN-099-high.md", issue_text(id="CN-099", title="High"))
         self.assertEqual(self.new("Next"), "CN-100")
 
-    def test_a_non_issue_file_does_not_affect_the_next_id(self):
+    def test_only_cn_prefixed_filenames_feed_the_derivation(self):
         self.new("Alpha")
-        (self.issues / "README.md").write_text("not an issue\n")
+        (self.issues / "notes-500.md").write_text("not an issue\n")
         self.assertEqual(self.new("Beta"), "CN-002")
 
     def test_the_id_field_matches_the_filename_prefix(self):

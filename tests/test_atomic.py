@@ -83,9 +83,15 @@ class NoLitterTests(CairnTestCase):
         self.cairn("check")
         self.assertEqual(self.temp_leftovers(), [])
 
-    def test_no_temp_files_remain_after_failing_commands(self):
+    def snapshot(self):
+        return {p.name: p.read_bytes() for p in sorted(self.issues.iterdir())}
+
+    def test_a_failing_command_writes_nothing_at_all(self):
+        """Not merely no temp file: no change to the directory whatsoever."""
         self.write_issue("CN-001-alpha.md", issue_text())
+        before = self.snapshot()
         for args in (("new", "Bad", "--acceptance", "@nope"),
+                     ("new", "Bad list", "--files", "src/a[1].ts"),
                      ("dep", "1", "--on", "99"),
                      ("dep", "1", "--remove", "--on", "1"),
                      ("close", "9"),
@@ -93,6 +99,7 @@ class NoLitterTests(CairnTestCase):
                      ("show", "9")):
             with self.subTest(args=args):
                 self.cairn(*args, expect=1)
+                self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.temp_leftovers(), [])
 
     def test_only_markdown_lands_in_the_issues_directory(self):
