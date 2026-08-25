@@ -38,3 +38,10 @@ re-litigate the choice. Git already holds the changelog.
 - 2026-08-24 Nothing in cairn ever writes to `CLAUDE.md` or `AGENTS.md`. Beads and Backlog.md both
   inject a managed instruction block. That block is what got beads removed from this machine, because
   it contradicted the owner's own workflow while claiming to be guidance rather than override.
+
+- 2026-08-24 Deleted `site/CLAUDE.md` and `site/AGENTS.md`, which `bun create next-app` generated. The
+  AGENTS.md carried a managed block whose own text reads "This block is written and re-added by
+  `next dev`", which is the exact behavior cairn exists to oppose, shipped by the framework. Worth
+  knowing that it returns on the next `next dev` run, so deleting it is a statement rather than a
+  fix. Cairn's answer is not to fight the injection but to keep repo knowledge somewhere an agent
+  chooses to read.

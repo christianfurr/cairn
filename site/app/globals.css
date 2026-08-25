@@ -1,0 +1,214 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+   Trailhead marker: cool granite ground, paper grain, one blaze-paint accent.
+   Committed light. Every surface paints its own background and color.
+   --------------------------------------------------------------------------- */
+
+@theme {
+  /* Granite. Cool, desaturated, blue-leaning neutrals. */
+  --color-granite-950: #0e1013;
+  --color-granite-900: #171a1f;
+  --color-granite-800: #23272e;
+  --color-granite-700: #363c45;
+  --color-granite-600: #525a65;
+  --color-granite-500: #737b87;
+  --color-granite-400: #99a0aa;
+  --color-granite-300: #b8bdc4;
+  --color-granite-200: #d1d4d7;
+  --color-granite-100: #e0e1e0;
+
+  /* Paper. The ground the granite sits on. */
+  --color-paper: #ecebe5;
+  --color-paper-deep: #e2e0d8;
+  --color-paper-edge: #d5d3ca;
+
+  /* Blaze. Trail paint. One accent, no second. */
+  --color-blaze: #b5661f;
+  --color-blaze-deep: #85480f;
+  --color-blaze-pale: #e6d4bb;
+
+  /* Type faces. */
+  --font-display: var(--font-anton), "Arial Narrow", ui-sans-serif, sans-serif;
+  --font-sans: var(--font-archivo), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, "SF Mono", monospace;
+
+  /* Fluid type scale. Defined once, used everywhere. */
+  --text-marker: clamp(10rem, 34vw, 31rem);
+  --text-plate: clamp(2.5rem, 7vw, 5.75rem);
+  --text-headline: clamp(2.25rem, 6.5vw, 5rem);
+  --text-title: clamp(1.6rem, 3.2vw, 2.75rem);
+  --text-lede: clamp(1.15rem, 2.1vw, 1.6rem);
+  --text-body: clamp(1rem, 1.05vw, 1.1875rem);
+  --text-note: 0.9375rem;
+  --text-code: clamp(0.8125rem, 1.05vw, 0.9375rem);
+  --text-eyebrow: 0.75rem;
+  --text-index: clamp(2.75rem, 6vw, 4.5rem);
+
+  --leading-marker: 0.78;
+  --leading-headline: 0.9;
+  --leading-title: 1.04;
+  --leading-lede: 1.42;
+  --leading-prose: 1.62;
+
+  --tracking-marker: -0.035em;
+  --tracking-headline: -0.02em;
+  --tracking-eyebrow: 0.22em;
+
+  /* Spacing rhythm. */
+  --spacing-gutter: clamp(1.25rem, 5vw, 6rem);
+  --spacing-band: clamp(4.5rem, 10vw, 9.5rem);
+  --spacing-step: clamp(1.75rem, 3.5vw, 3.25rem);
+  --spacing-rail: 13rem;
+  --spacing-measure: 34rem;
+
+  --radius-plate: 2px;
+
+  /* Motion. */
+  --ease-settle: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Durations live outside @theme: Tailwind v4 has no --duration-* namespace,
+   and these are consumed by the keyframe rules below rather than by utilities. */
+:root {
+  --duration-stone: 620ms;
+  --duration-quick: 160ms;
+  --duration-settle: 900ms;
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)'/%3E%3C/svg%3E");
+  color-scheme: light;
+}
+
+html {
+  background-color: var(--color-paper);
+  scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+body {
+  background-color: var(--color-paper);
+  color: var(--color-granite-900);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Paper grain. A fixed texture plate over the whole page, never a gradient. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  opacity: 0.34;
+  mix-blend-mode: overlay;
+  background-image: var(--grain);
+  background-size: 160px 160px;
+}
+
+::selection {
+  background-color: var(--color-blaze);
+  color: var(--color-paper);
+}
+
+/* --- Stone silhouettes ---------------------------------------------------- */
+/* Layered CSS shapes. Each is an irregular quadrant radius, so no two stones
+   in the stack read as the same rock. */
+
+@utility stone-a {
+  border-radius: 24% 18% 15% 21% / 52% 44% 40% 48%;
+}
+@utility stone-b {
+  border-radius: 15% 24% 21% 18% / 44% 56% 42% 38%;
+}
+@utility stone-c {
+  border-radius: 21% 14% 24% 17% / 58% 40% 46% 36%;
+}
+@utility stone-d {
+  border-radius: 18% 22% 14% 21% / 40% 52% 38% 50%;
+}
+@utility stone-e {
+  border-radius: 22% 17% 20% 24% / 48% 38% 54% 42%;
+}
+
+/* One hard, blurless cast shadow across the whole silhouette. Printed, not lit. */
+@utility cairn-cast {
+  filter: drop-shadow(3px 5px 0 var(--color-paper-edge));
+}
+@utility cairn-cast-sm {
+  filter: drop-shadow(2px 3px 0 var(--color-paper-edge));
+}
+
+/* --- Motion layer ---------------------------------------------------------
+   Everything below is scroll-driven CSS with no JavaScript. With JS disabled,
+   with an unsupporting browser, or under reduced motion, every stone is
+   already stacked and every element is already at rest.
+   -------------------------------------------------------------------------- */
+
+@keyframes stone-rise {
+  from {
+    opacity: 0;
+    transform: translateY(1.4rem) scaleY(0.35);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scaleY(1);
+  }
+}
+
+@keyframes settle-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.9rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .settle {
+    animation: settle-in var(--duration-settle) var(--ease-settle) both;
+    animation-delay: calc(var(--settle-step, 0) * 110ms);
+  }
+
+  @supports (animation-timeline: view()) {
+    /* Mini cairns below lg: the newest stone rises as its section arrives. */
+    .stone-new {
+      animation: stone-rise linear both;
+      animation-timeline: view();
+      animation-range: entry 8% entry 62%;
+      transform-origin: 50% 100%;
+    }
+  }
+
+  @supports (animation-timeline: view()) and (timeline-scope: --cn-1) {
+    .cairn-scope {
+      timeline-scope: --cn-1, --cn-2, --cn-3, --cn-4, --cn-5, --cn-6;
+    }
+    .marks-1 { view-timeline-name: --cn-1; }
+    .marks-2 { view-timeline-name: --cn-2; }
+    .marks-3 { view-timeline-name: --cn-3; }
+    .marks-4 { view-timeline-name: --cn-4; }
+    .marks-5 { view-timeline-name: --cn-5; }
+    .marks-6 { view-timeline-name: --cn-6; }
+
+    .rail-stone {
+      animation: stone-rise linear both;
+      animation-range: entry 12% entry 78%;
+      transform-origin: 50% 100%;
+    }
+    .rail-stone-1 { animation-timeline: --cn-1; }
+    .rail-stone-2 { animation-timeline: --cn-2; }
+    .rail-stone-3 { animation-timeline: --cn-3; }
+    .rail-stone-4 { animation-timeline: --cn-4; }
+    .rail-stone-5 { animation-timeline: --cn-5; }
+    .rail-stone-6 { animation-timeline: --cn-6; }
+  }
+}
