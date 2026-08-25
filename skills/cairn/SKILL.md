@@ -88,6 +88,7 @@ to read.
 | `cairn blocked` | Open issues with at least one blocker still open or in progress |
 | `cairn map` | Prints `MAP.md`. `--stamp` rewrites `verified_at_sha` and `verified_at`, body untouched |
 | `cairn check` | Dangling `blocked_by` ids, cycles, missing acceptance, id mismatches, map staleness |
+| `cairn serve` | Serves the ledger as one page on loopback, with a prompt box that runs an agent and streams its work. `--allow ask|edits|all` decides what a run may do, `--open` opens a browser |
 
 There is no `cairn plan`. Planning is a workflow you run yourself, described in
 `references/planner.md`, and its output is written with `cairn new` and `cairn dep` like any other
