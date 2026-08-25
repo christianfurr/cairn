@@ -97,10 +97,17 @@ the reverse index in memory when they need it.
 
 ### Resolution and dangling references
 
-An id in `blocked_by` that matches no file is a **dangling reference**. It is not an error at write
-time, because an issue may reference one that has not been created yet during planning. It is an
-error that `cairn check` reports, and a blocked-by pointing at nothing is treated as **not
-blocking**, so a typo can never freeze work permanently.
+An id in `blocked_by` that matches no file is a **dangling reference**. Write time and read time
+treat it differently, on purpose.
+
+**At write time, `cairn dep` rejects an unknown id** and names the fix. Almost every dangling
+reference typed at a keyboard is a typo, and rejecting it immediately removes that entire class of
+problem. A planner emitting a batch of issues creates them all first, then wires the edges, which
+costs one extra pass and is worth it.
+
+**At read time, resolution is permissive.** A `blocked_by` entry pointing at nothing does **not**
+block, because dangling references still arise from deleting an issue or hand-editing a file, and a
+typo must never freeze work permanently. `cairn check` reports every one it finds.
 
 ## MAP.md
 
