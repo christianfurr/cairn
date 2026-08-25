@@ -1,5 +1,5 @@
 ---
-verified_at_sha: 367a55b
+verified_at_sha: 2d59403
 verified_at: 2026-08-24
 ---
 
