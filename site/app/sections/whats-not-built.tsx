@@ -12,9 +12,9 @@ type Item = {
 
 const ITEMS: Item[] = [
   {
-    title: "A test suite for the CLI",
-    tag: "CN-004",
-    body: "The CLI writes to your data, so this is the highest-value follow-up rather than a nicety. Round-trip byte identity is the case that matters most, because a parser that silently reformats a file it misread is worse than one that refuses to open it.",
+    title: "A measured handoff pilot",
+    tag: "CN-040",
+    body: "The regression suite exercises CLI, HTTP, runner, installation and discovery behavior. The next question is whether users save time without accumulating stale guidance; that needs a consenting-user pilot, not a claim based on a demo.",
   },
   {
     title: "Dark mode",

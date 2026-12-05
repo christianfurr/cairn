@@ -11,10 +11,10 @@ const STEPS = [
   },
   {
     numeral: "02",
-    title: "Give the agent the convention",
+    title: "Install and start",
     label: "shell",
-    code: "cp -r cairn/skills/cairn ~/.claude/skills/cairn\n",
-    body: "The skill teaches the agent to read .cairn/MAP.md before touching code, and to leave the next one a trail on the way out. Nothing is written into your CLAUDE.md, and nothing rewrites it later.",
+    code: 'cd cairn\npython3 scripts/install.py --prefix "$HOME/.local"\nexport PATH="$HOME/.local/bin:$PATH"\n# In your project:\ncairn init\ncairn doctor\ncairn new "Try a handoff" --acceptance "A fresh session can find this issue."\ncairn ready\n',
+    body: "Python 3.12+ and Git are required; the CLI has no Python package dependencies. Skill installation is optional and explicit. The installer preserves conflicting user files and never edits CLAUDE.md or AGENTS.md.",
   },
 ];
 
@@ -29,8 +29,8 @@ export function Install() {
       />
 
       <p className="mt-step max-w-[58ch] text-lede leading-lede text-granite-800">
-        This is early. There is no package to publish yet and no install script
-        to run, so there are two steps and both of them are files.
+        Install into a user-owned directory without administrator access. Start with
+        a small issue, then optionally open the local dashboard with cairn serve.
       </p>
 
       <ol className="mt-step space-y-10 sm:space-y-12">
@@ -61,9 +61,8 @@ export function Install() {
       </ol>
 
       <p className="mt-step max-w-[58ch] border-l-2 border-blaze pl-6 text-granite-800 sm:pl-8">
-        That is the whole install. Point an agent at a repository and the first
-        thing it writes is the map, so the second session on that repo costs
-        less than the first.
+        The initial map is a template. Verify its claims before relying on it.
+        Claude is optional; the CLI and ledger dashboard work without an agent.
       </p>
     </section>
   );

@@ -45,3 +45,8 @@ re-litigate the choice. Git already holds the changelog.
   knowing that it returns on the next `next dev` run, so deleting it is a statement rather than a
   fix. Cairn's answer is not to fight the injection but to keep repo knowledge somewhere an agent
   chooses to read.
+
+- 2026-12-04 Supported ledger writers use transient OS locks around read-modify-write, while
+  runner locks are separate so one active dashboard agent can invoke the CLI. Neither is
+  durable project state or isolation from external editors. Full concurrent code isolation
+  stays deferred until canonical-ledger reconciliation is designed.

@@ -67,7 +67,7 @@ Context, approach, and anything the next agent needs that the title does not car
 | Field | Values | Required | Notes |
 |---|---|---|---|
 | `id` | `CN-<n>`, zero-padded to 3 | yes | Must match the filename prefix |
-| `title` | one line | yes | Imperative, under 80 characters |
+| `title` | one line | yes | Imperative, at most 80 characters |
 | `status` | `open`, `in_progress`, `closed`, `dropped` | yes | See below on why `blocked` is absent |
 | `priority` | `0` to `4`, 0 highest | yes | Borrowed from `tk`. Numeric so sorting is obvious |
 | `type` | `bug`, `feature`, `task`, `epic`, `chore` | yes | |
@@ -204,6 +204,17 @@ The waiver section is the part that matters in six months. A review that records
 fixed loses the reasoning behind everything that did not.
 
 ## Concurrency
+
+Supported CLI and dashboard mutations acquire a repository-scoped OS lock before reloading,
+allocating IDs or changing records, then replace the affected document atomically. Locks are
+transient coordination under the user's temporary directory, not committed ledger records.
+The current backend requires flock on a local Unix filesystem. Process termination releases the
+OS lock; lock paths must not be unlinked while another writer might hold their inode.
+
+Dashboard runners use a separate repository lock and only one may be active, including across
+server instances. This permits the running agent to invoke short-lived CLI mutations without
+deadlocking itself. It does not isolate arbitrary code changes, external editors or independent
+clones/branches. Full concurrent code-editing isolation remains CN-022.
 
 Ids are sequential, derived from the highest existing file rather than from a counter file, so there
 is no state to corrupt. Two agents creating an issue at the same instant on different branches can

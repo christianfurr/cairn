@@ -73,19 +73,37 @@ it, and re-stamps what it refreshed. **A stale map is worse than no map, because
 
 ## Install
 
-There is no package and no install script, because neither exists yet. There are two files.
+The CLI uses Python 3.12+ and Git with no Python packages. This release was tested on Linux
+with a local filesystem; Windows and network-filesystem locking are not supported. CI also
+checks macOS and Python 3.13, but those results must pass before they are advertised as verified.
 
 ```bash
 git clone https://github.com/christianfurr/cairn.git
-cp -r cairn/skills/cairn ~/.claude/skills/cairn     # teach the agent the convention
-ln -s "$PWD/cairn/cairn" /usr/local/bin/cairn       # optional, puts the CLI on PATH
+cd cairn
+python3 scripts/install.py --prefix "$HOME/.local"
+# Optional Claude skill; never changes CLAUDE.md or AGENTS.md:
+python3 scripts/install.py --prefix "$HOME/.local" --skill-dir "$HOME/.claude/skills/cairn"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Then, in any repo:
+The installer creates parents, supports a user-owned prefix without sudo, and refuses to overwrite
+unrelated or modified files. Repeat installs with identical contents are safe. Before upgrading,
+preserve your installed copy and explicitly move it aside. To uninstall, remove only the installed
+`bin/cairn` and optional Cairn skill directory you selected; your project's `.cairn` stays intact.
+
+Then in the project you want to track:
 
 ```bash
 cairn init
+cairn doctor
+cairn new "Try a handoff" --acceptance "A fresh session can find this issue."
+cairn ready
+cairn serve
 ```
+
+`init` preserves existing files. Its initial map is a template, not researched knowledge. Fill it
+with verified paths before relying on it. Claude is optional: the CLI and ledger dashboard work
+without it. Installing an executable does not configure Claude login or prove agent integration.
 
 ## Commands
 
@@ -102,11 +120,15 @@ cairn note ID "text"           append a dated bullet under ## Notes
 cairn ready                    open issues with no unfinished blocker
 cairn blocked                  open issues waiting on something
 cairn map [--stamp]            print the map, or re-stamp its freshness fields
-cairn check                    dangling ids, cycles, missing acceptance, map staleness
+cairn check                    integrity and schema diagnostics
+cairn doctor [--json]           required and optional setup diagnostics
+cairn context [ID]             bounded task context with source paths
+cairn search "query" [--json]   literal search through ledger documents
+cairn map --changes             verification hints without re-stamping
 cairn serve                    open the ledger in a browser and run work from it
 ```
 
-Python 3, standard library only. One file, no dependencies, no database, no daemon, no cache.
+Python 3.12+, standard library only. One file, no dependencies, no database, no daemon, no cache.
 
 Planning is not a command. It is an agent workflow, described in `skills/cairn/references/planner.md`,
 whose output is written with `cairn new` and `cairn dep`.
@@ -122,19 +144,20 @@ duplicated and nothing can drift. Clicking a status writes through the same path
 the resulting file is byte for byte what `cairn close` would have written.
 
 The prompt box hands work to the `claude` binary you already have, streams its tool calls as they
-happen, and updates the board as issues move. There is no server process left running afterward, no
-account, and no new dependency: it binds to loopback and stops when you close it.
+happen, and updates the board as issues move. It binds to loopback by default. Stop the foreground
+server with Ctrl-C; closing a browser tab does not stop it. There is one active runner per repo,
+across chats and server instances, so competing agents cannot be launched from the board. This does
+not isolate external editors, independent branches or agents started by other tools.
 
 `--allow` decides what a run may do without you.
 
 | Mode | What a run can do |
 |---|---|
-| `ask` | Nothing that needs approval. A headless session cannot prompt, so edits are denied. |
-| `edits` (default) | Write files. Shell commands still need approval and are denied. |
-| `all` | Everything, no gates. |
+| `ask` | Read-only ledger controls; agent requests needing headless approval are denied by its permission system. This is not a sandbox. |
+| `edits` (default) | Ledger edits and agent file writes, plus the Cairn CLI and read-only Git commands. Other shell commands need approval. |
+| `all` | Ledger edits and broad agent permissions. Select deliberately. |
 
-Worth knowing before you use the prompt box: a run costs real money, roughly thirty cents for
-something trivial, and the page shows the cost when it finishes. With `claude` absent the board
+Agent runs may incur charges through your configured provider; costs vary. The page shows the cost reported by the agent when it finishes. With `claude` absent the board
 still reads and writes, and the prompt box says why it is disabled.
 
 ## Cairn tracks itself
@@ -146,8 +169,19 @@ parse markdown a person typed, the promise would be false.
 ## Status
 
 Early, and one person's tool. `docs/DESIGN.md` is the specification, and where the CLI or the skill
-disagrees with it, they are wrong. There is no test suite yet, tracked as `CN-004`, and since the
-CLI writes to your data that is the highest-value thing to add next.
+disagrees with it, they are wrong. Run `python3 -m unittest discover -s tests -v` for CLI,
+HTTP, runner, discovery and installation regressions. The optional Playwright browser check is
+`node tests/dashboard-smoke.cjs` after installing Playwright and Chromium as development tools.
+No browser or package manager is needed to use the CLI.
+
+Supported concurrent CLI/server writes use repository locks and atomic replacement. Arbitrary
+external editors and separate branches do not share that coordination. Invalid records are
+reported, never repaired silently. The frontmatter format is intentionally narrow: plain scalar
+lines and bare lists, LF line endings, no nested YAML. Preserve originals before manual recovery.
+
+See [the roadmap](docs/ROADMAP.md), [agent integration](docs/AGENT-INTEGRATION.md), and
+[release verification](docs/RELEASING.md). No stable release or cross-platform claim follows from
+one successful machine run.
 
 ## Prior art
 

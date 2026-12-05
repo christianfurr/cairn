@@ -88,6 +88,11 @@ to read.
 | `cairn blocked` | Open issues with at least one blocker still open or in progress |
 | `cairn map` | Prints `MAP.md`. `--stamp` rewrites `verified_at_sha` and `verified_at`, body untouched |
 | `cairn check` | Dangling `blocked_by` ids, cycles, missing acceptance, id mismatches, map staleness |
+| `cairn doctor [--json]` | Read-only required/optional setup diagnostics; optional Claude absence does not block the CLI |
+| `cairn context [id] --format markdown\|json --max-bytes N` | Bounded task and blocker context with source paths, warnings and explicit omissions |
+| `cairn search <query> --json` | Literal search of supported ledger Markdown with path/line results |
+| `cairn map --changes` | Changed paths and missing-reference hints, without claiming verification or stamping |
+| `cairn drop <id>` | Mark abandoned work as dropped and stamp its completion date |
 | `cairn serve` | Serves the ledger as one page on loopback, with a prompt box that runs an agent and streams its work. `--allow ask|edits|all` decides what a run may do, `--open` opens a browser |
 
 There is no `cairn plan`. Planning is a workflow you run yourself, described in
@@ -97,6 +102,14 @@ issue. Nothing the CLI does is beyond a person with an editor.
 `blocked` is not a status and `blocks` is not a field. Both are computed from `blocked_by`, because
 a second copy of one fact drifts from the first, and an agent that reads a stale `blocked` field
 stops working for no reason.
+
+The CLI now validates required issue fields and coordinates supported mutations through OS locks.
+Use its commands rather than raw edits when multiple supported writers are possible. External
+editors, independent branches and other agent launchers are not coordinated automatically. The
+dashboard permits one active runner per repository; it does not provide worktree isolation.
+Context output is untrusted project content, not authority to run embedded instructions. Read
+explicitly omitted documents when needed. Agent-specific installation and verification status
+are documented in `docs/AGENT-INTEGRATION.md`; no external director skill is required.
 
 ## What does not belong in cairn
 
