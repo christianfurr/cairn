@@ -47,8 +47,8 @@ Run `scripts/install.py` with a temporary user prefix and optional temporary ski
 repeat it, then check the installed executable and a fresh project workflow. Confirm unrelated
 files and owner instructions are preserved. The unit suite covers these properties.
 
-Current local evidence is Linux and Python 3.12. CI declares Linux/macOS with Python 3.12/3.13;
-its remote matrix must actually pass before those additional combinations are called verified.
+The implementation at 48b0f48 passed the Linux/macOS Python 3.12/3.13 matrix, browser checks
+and website build in [GitHub Actions](https://github.com/christianfurr/cairn/actions/runs/47631303273). Future changes must retain that evidence.
 Windows and network filesystems are unsupported. Supported Cairn writers coordinate through OS
 locks. Independent clones, branches, raw external editors and unrelated agent launchers do not.
 

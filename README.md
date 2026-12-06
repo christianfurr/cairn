@@ -135,9 +135,9 @@ information that prevents useful progress; continue independent setup work.
 
 ## Install
 
-The CLI uses Python 3.12+ and Git with no Python packages. This release was tested on Linux
-with a local filesystem; Windows and network-filesystem locking are not supported. CI also
-checks macOS and Python 3.13, but those results must pass before they are advertised as verified.
+The CLI uses Python 3.12+ and Git with no Python packages. CI verified Linux and macOS with
+Python 3.12 and 3.13, both browser suites and the website build. Windows and network-filesystem
+locking are not supported. See the linked implementation review for exact evidence and limits.
 
 ```bash
 git clone https://github.com/christianfurr/cairn.git

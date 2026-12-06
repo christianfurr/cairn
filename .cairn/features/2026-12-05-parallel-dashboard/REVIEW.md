@@ -96,5 +96,7 @@ advance verification stamps. Template maps are explicitly labelled unverified gu
 
 No paid model call or external participant outreach occurred. Real-provider permissions,
 authentication, costs and external usability remain unrun under CN-064/CN-065 and earlier related
-gates. CI for this new commit is pending the authorized push; the older b59733f workflow has an
-observed successful GitHub run. This section will record the new run after it is observed.
+gates. Code commit `48b0f488e06d1676669420b90038c6af5c35c8ca` passed all six jobs in
+[GitHub Actions](https://github.com/christianfurr/cairn/actions/runs/47631303273): Linux/macOS with Python 3.12/3.13, both browser suites, and the website lint/typecheck/build.
+Each Python matrix job executed 182 tests. The subsequent evidence-only documentation commit
+does not change runtime code; it records these observed results and refreshes the map stamp.

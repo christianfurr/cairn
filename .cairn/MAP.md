@@ -1,5 +1,5 @@
 ---
-verified_at_sha: b59733f
+verified_at_sha: 48b0f48
 verified_at: 2026-12-06
 ---
 
@@ -59,7 +59,8 @@ The suite covers CLI, HTTP, subprocess, installation, discovery and concurrency 
 `doctor`, `context`, `handoff`, `search`, `demo`, `work`, `repair` and map proposals are implemented. Optional headless browser
 verification lives in `tests/dashboard-smoke.cjs` (legacy) and `tests/dashboard-workspace.cjs` (current),
 and needs development-only Playwright/Chromium.
-CI is configured in `.github/workflows/ci.yml`; its remote matrix remains unverified locally.
+CI in `.github/workflows/ci.yml` passed Linux/macOS on Python 3.12/3.13, both browser
+suites and the website build for code commit `48b0f48`. See the implementation REVIEW.md.
 
 # Gotchas
 
