@@ -9,8 +9,12 @@ import sys
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, required=True)
-    parser.add_argument('--skill-dir', type=Path, help='optional explicit destination for Cairn skill')
+    skills=parser.add_mutually_exclusive_group()
+    skills.add_argument('--skill-dir', type=Path, help='optional explicit destination for Cairn skill')
+    skills.add_argument('--agent', choices=('claude','codex'), help='explicitly install skill into this agent user directory')
     args = parser.parse_args()
+    if args.agent:
+        args.skill_dir=Path.home()/('.agents' if args.agent=='codex' else '.claude')/'skills/cairn'
     source = Path(__file__).resolve().parents[1]
     target = args.prefix.expanduser() / 'bin' / 'cairn'
     copies = [(source / 'cairn', target)]

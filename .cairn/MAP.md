@@ -1,6 +1,6 @@
 ---
-verified_at_sha: d7d6d30
-verified_at: 2026-12-05
+verified_at_sha: b59733f
+verified_at: 2026-12-06
 ---
 
 # What this repo is
@@ -18,6 +18,7 @@ the landing page.
 | `skills/cairn/SKILL.md` | What an agent reads to learn the convention. Installs to `~/.claude/skills/cairn/`. |
 | `site/app/page.tsx` | The landing page. |
 | `docs/ROADMAP.md` | Release priorities, known defects, proposed features, and validation gates. |
+| `docs/NEXT-RELEASE.md` | Parallel-agent/dashboard scope, evidence and remaining provider/pilot checks, CN-042–CN-065. |
 | `.cairn/features/2026-12-04-release-readiness/` | PRD, implementation design, and user/agent flows for CN-023 through CN-041. |
 
 # Where things live
@@ -55,8 +56,9 @@ cd site && bun run lint          # zero warnings
 ```
 
 The suite covers CLI, HTTP, subprocess, installation, discovery and concurrency regressions.
-`doctor`, `context`, `search` and `map --changes` are implemented. Optional headless browser
-verification lives in `tests/dashboard-smoke.cjs` and needs development-only Playwright/Chromium.
+`doctor`, `context`, `handoff`, `search`, `demo`, `work`, `repair` and map proposals are implemented. Optional headless browser
+verification lives in `tests/dashboard-smoke.cjs` (legacy) and `tests/dashboard-workspace.cjs` (current),
+and needs development-only Playwright/Chromium.
 CI is configured in `.github/workflows/ci.yml`; its remote matrix remains unverified locally.
 
 # Gotchas
@@ -71,11 +73,15 @@ CI is configured in `.github/workflows/ci.yml`; its remote matrix remains unveri
   agents creating an issue simultaneously on different branches can claim the same id. Git surfaces
   it as a conflict between two adds. Accepted trade-off, documented in `docs/DESIGN.md`.
 - **Supported mutations now use OS locks around reload through save.** These protect CLI and
-  HTTP writers on local Unix filesystems, not arbitrary editors or independent branches. One
-  dashboard runner per repo is enforced separately; full code isolation remains CN-022.
+  HTTP writers on local Unix filesystems, not arbitrary editors or independent branches. Managed workers
+  use separate worktrees and a canonical coordinator; legacy chats retain the single-run limit.
 - **Never write to `CLAUDE.md` or `AGENTS.md`.** Beads and Backlog.md both inject a managed block
   into an always-loaded instruction file. That behavior is the specific thing this project exists to
   avoid.
-- **Dashboard launching supports Claude only.** It uses self-contained instructions, not an
-  external director skill. Real-provider authentication and permissions need a manual check.
-  See `docs/AGENT-INTEGRATION.md`; portable CLI context needs no provider integration.
+- **Dashboard workers support manual mode and explicit Codex/Claude adapters.** No external
+  director skill is needed. Real-provider authentication and billing remain unverified. See
+  `docs/AGENT-INTEGRATION.md`; manual worktrees work with existing terminal editors/agents.
+- **Parallel execution is opt-in with `serve --parallel` or `work start ID --parallel`.**
+  It allows two isolated scopes; code integration is always explicit and serialized. Runtime
+  metadata lives under the Git common directory; canonical facts stay in Markdown. Unknown
+  process ownership, dirty code, changed acceptance and stale candidates stop unsafe actions.

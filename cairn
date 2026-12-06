@@ -119,8 +119,15 @@ def repository_lock(root, purpose='ledger', blocking=True):
 def mutation(function):
     @functools.wraps(function)
     def locked(*args, **kwargs):
-        root = (args[0] if function.__name__ == 'apply_change' else
-                Path.cwd() if function.__name__ == 'cmd_init' else find_root())
+        worker = managed_worker()
+        if worker and (worker.get('state') not in ('working','running') or function.__name__ != 'cmd_note' or to_id(args[0].id) != worker['issue']):
+            raise CairnError('managed workers may only add notes to their own task; submit code for review')
+        if worker and function.__name__ == 'cmd_note':
+            forwarded = forward_worker_note(worker, args[0].text)
+            if forwarded:
+                return 0
+        root = (args[0] if function.__name__ in ('apply_change', 'edit_task') else
+                Path.cwd() if function.__name__ == 'cmd_init' else getattr(args[0], 'root', None) or find_root())
         with repository_lock(root):
             return function(*args, **kwargs)
     return locked
@@ -244,9 +251,9 @@ def parse_list(text, where):
     return items
 
 
-def parse_document(path):
+def parse_document(path, supplied_text=None):
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = supplied_text if supplied_text is not None else path.read_bytes().decode("utf-8")
     except UnicodeDecodeError:
         raise CairnError("read %s: file is not valid UTF-8; re-save it as UTF-8" % path)
     if "\r" in text:
@@ -306,6 +313,12 @@ def save(doc):
 
 
 def find_root():
+    worker = managed_worker()
+    if worker:
+        return Path(worker['root'])
+    canonical = configured_root()
+    if canonical:
+        return canonical
     start = Path.cwd().resolve()
     for candidate in (start,) + tuple(start.parents):
         if (candidate / ".cairn").is_dir():
@@ -356,6 +369,8 @@ def to_id(token):
 
 
 def id_or_fail(token, operation):
+    if not isinstance(token,str):
+        raise CairnError(operation+': issue ID must be text')
     key = to_id(token)
     if key is None:
         raise CairnError("%s: %r is not an issue id; pass CN-014 or 14"
@@ -497,7 +512,7 @@ def cmd_init(args):
 
 @mutation
 def cmd_new(args):
-    root = find_root()
+    root = getattr(args, 'root', None) or find_root()
     if not args.title.strip() or len(args.title) > 80:
         raise CairnError('new: title must contain 1 through 80 characters')
     directory = issues_dir(root)
@@ -508,7 +523,7 @@ def cmd_new(args):
         "blocked_by": [id_or_fail(token, "new --blocked-by")
                        for token in split_csv(args.blocked_by)],
         "files": split_csv(args.files), "acceptance": args.acceptance,
-        "assignee": None, "created": today(), "closed": None,
+        "assignee": getattr(args,"assignee",None), "created": today(), "closed": None,
     }
     for field, value in values.items():
         reject_unwritable(field, value, "new")
@@ -522,6 +537,7 @@ def cmd_new(args):
     doc = Doc(directory / ("%s-%s.md" % (key, slugify(args.title))),
               list(ISSUE_ORDER), values, {}, body)
     save(doc)
+    args.created_id = key
     print("%s %s" % (key, doc.path.relative_to(root)))
     return 0
 
@@ -758,6 +774,10 @@ def map_path(root):
 def cmd_map(args):
     root = find_root()
     path = map_path(root)
+    if args.suggest:
+        print(json.dumps(map_suggestions(root),indent=2)); return 0
+    if args.apply:
+        return apply_map_suggestions(root,args)
     if args.changes:
         print(json.dumps(map_changes(root), indent=2))
         return 0
@@ -790,6 +810,8 @@ def map_freshness(root):
     if moved:
         return ("%s, and %s appeared or disappeared since; run cairn map --stamp"
                 % (behind, plural(len(moved), "file"))), True
+    if doc.body.strip()==MAP_BODY.strip():
+        behind += '; template only, not verified project guidance'
     return behind, False
 
 
@@ -904,7 +926,7 @@ def cmd_doctor(args):
         note, stale = map_freshness(root)
         checks.append({'name': 'ledger', 'ok': not problems, 'required': True,
                        'message': '; '.join(problems) or 'valid ledger'})
-        checks.append({'name': 'map', 'ok': not stale, 'required': False, 'message': note})
+        checks.append({'name': 'map', 'ok': not stale and 'template only' not in note, 'required': False, 'message': note})
     except (CairnError, OSError) as error:
         checks.append({'name': 'ledger', 'ok': False, 'required': True,
                        'message': str(error)})
@@ -971,7 +993,7 @@ def cmd_context(args):
     paths += ['.cairn/MAP.md', '.cairn/DECISIONS.md']
     try:
         note, stale = map_freshness(root)
-        if stale:
+        if stale or 'template only' in note:
             warnings.append(note)
     except CairnError as error:
         warnings.append(str(error))
@@ -1122,6 +1144,7 @@ def read_ledger(root, allow="edits"):
         # The page shows the body; issue_payload carries frontmatter only, and it
         # stays that way so the CLI's --json output does not grow a prose field.
         payload["body"] = doc.body
+        payload["revision"] = revision(doc)
         issues.append(payload)
     note, stale = map_freshness(root)
     return {"issues": issues, "repo": root.name, "allow": allow,
@@ -1528,6 +1551,14 @@ def tool_target(name, payload):
     return value if len(value) <= 120 else value[:117] + "..."
 
 
+def public_payload(value):
+    if isinstance(value,list):return [public_payload(v) for v in value]
+    if isinstance(value,dict):
+        run=isinstance(value.get('id'),str) and value['id'].startswith('r-') and 'provider' in value
+        return {k:public_payload(v) for k,v in value.items() if not (run and k=='generation')}
+    return value
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "cairn"
     protocol_version = "HTTP/1.1"
@@ -1556,7 +1587,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.context
 
     def send_json(self, payload, status=200):
-        body = json.dumps(payload).encode("utf-8")
+        body = json.dumps(public_payload(payload)).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1575,6 +1606,46 @@ class Handler(BaseHTTPRequestHandler):
         if not self.trusted_host():
             return self.reject('untrusted Host', 403)
         root = self.context["root"]
+        if self.path == '/legacy':
+            return self.send_text(LEGACY_PAGE.replace('__CAIRN_TOKEN__', self.context['token']), kind='text/html; charset=utf-8')
+        if self.path.startswith('/api/maintenance?'):
+            kind=parse_qs(urlsplit(self.path).query).get('kind',[''])[0]
+            try:
+                if kind=='map':return self.send_json(map_suggestions(root))
+                if kind=='repair':return self.send_json(repair_plan(root))
+                return self.reject('unknown maintenance kind',400)
+            except (CairnError,OSError,ValueError) as error:return self.send_json({'error':str(error)},409)
+        if self.path.startswith('/api/context?'):
+            params=parse_qs(urlsplit(self.path).query)
+            kind=params.get('kind',['context'])[0]
+            if kind not in ('context','handoff'): return self.reject('invalid context kind',400)
+            key=params.get('id',[''])[0]
+            if to_id(key) is None: return self.reject('invalid issue ID',400)
+            done=subprocess.run([sys.executable,str(Path(__file__).resolve()),kind,key],cwd=root,capture_output=True,text=True)
+            return self.send_json({'text':done.stdout} if done.returncode==0 else {'error':done.stderr},200 if done.returncode==0 else 400)
+        if self.path.startswith('/api/work/events?'):
+            params=parse_qs(urlsplit(self.path).query)
+            try:
+                run=self.context['coordinator'].get(params.get('id',[''])[0])
+                after=int(params.get('after',['0'])[0])
+                if after<0:raise ValueError('negative sequence')
+                events=run.get('events',[])
+                return self.send_json({'id':run['id'],'state':run['state'],'sequence':run.get('sequence',0),
+                    'events':[e for e in events if e['id']>after],
+                    'gap':bool(events and events[0]['id']>after+1)})
+            except (CairnError,ValueError) as error:return self.send_json({'error':str(error)},400)
+        if self.path.startswith('/api/work/diff?'):
+            try:
+                key=parse_qs(urlsplit(self.path).query).get('id',[''])[0]
+                return self.send_json({'diff':self.context['coordinator'].diff(key)})
+            except CairnError as error: return self.send_json({'error':str(error)},404)
+        if self.path == '/api/work':
+            manager = self.context['coordinator']
+            try:
+                return self.send_json({'runs': manager.list(), 'parallel': manager.parallel,
+                'providers': {p: bool(shutil.which(p)) for p in ('claude','codex')}})
+            except CairnError as error:
+                return self.send_json({'error':str(error)},409)
         if self.path == "/":
             return self.send_text(PAGE.replace('__CAIRN_TOKEN__', self.context['token']),
                                   kind="text/html; charset=utf-8")
@@ -1608,7 +1679,16 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin != 'http://' + self.headers.get('Host', ''):
             return self.reject('foreign Origin', 403)
         token = self.headers.get('X-Cairn-Token', '')
-        if not token or not hmac.compare_digest(token.encode(), self.context['token'].encode()):
+        worker_request = self.path == '/api/worker/note'
+        expected = self.context['token']
+        worker = None
+        if worker_request:
+            try:
+                worker = self.context['coordinator'].get(self.headers.get('X-Cairn-Run',''))
+                if worker['state'] not in ('working','running'): return self.reject('stale worker attempt',403)
+                expected = worker['generation']
+            except (KeyError,CairnError): return self.reject('unknown worker',403)
+        if not token or not hmac.compare_digest(token.encode(), expected.encode()):
             return self.reject('missing or invalid session token; reload the page', 403)
         if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
             return self.reject('expected application/json', 415)
@@ -1626,6 +1706,54 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject('body must be valid JSON', 400)
         if not isinstance(payload, dict):
             return self.reject('body must be a JSON object', 400)
+
+        if worker_request:
+            note=payload.get('note')
+            if not isinstance(note,str) or not note.strip(): return self.reject('note must be text',400)
+            manager=self.context['coordinator']
+            try:
+                with repository_lock(manager.lock_root,'metadata'), repository_lock(root):
+                    current=manager.get(worker['id'])
+                    if current['generation']!=worker['generation'] or current['state'] not in ('working','running'):
+                        return self.reject('stale worker attempt',403)
+                    doc=resolve(build_index(load_issues(root)),worker['issue'],'worker note')
+                    if doc.get('assignee')!='agent:'+worker['id']: return self.reject('ownership changed',403)
+                    doc.body=append_note(doc.body,note);save(doc)
+                return self.send_json({'id':worker['issue']})
+            except CairnError as error:return self.send_json({'error':str(error)},409)
+        if self.path in ('/api/task','/api/task/edit','/api/work/action','/api/work/preview','/api/maintenance'):
+            if self.context['allow'] not in ('edits','all'):
+                return self.reject('ledger is read only in ask mode', 403)
+            try:
+                if self.path == '/api/maintenance':
+                    return self.send_json(apply_maintenance(root,payload))
+                if self.path == '/api/task':
+                    return self.send_json({'id': create_task(root,payload)})
+                if self.path == '/api/task/edit':
+                    return self.send_json({'id': edit_task(root,payload.get('id',''),payload)})
+                manager = self.context['coordinator']
+                if self.path == '/api/work/preview':
+                    if not isinstance(payload.get('ids'),list): raise CairnError('ids must be a list')
+                    return self.send_json(manager.preview(payload['ids']))
+                action, key = payload.get('action'), payload.get('id')
+                if action == 'assign_batch':
+                    if not isinstance(payload.get('ids'),list):raise CairnError('ids must be a list')
+                    return self.send_json(manager.assign_batch(payload['ids'],payload.get('provider','manual')))
+                if action == 'reject':return self.send_json(manager.reject(key,payload.get('feedback','')))
+                if action == 'assign':
+                    return self.send_json(manager.assign(key,payload.get('provider','manual')))
+                if action == 'diff': return self.send_json({'diff':manager.diff(key)})
+                if action == 'check':
+                    import shlex
+                    command = payload.get('command','')
+                    if not isinstance(command,str): raise CairnError('check must be text')
+                    return self.send_json(manager.check(key,shlex.split(command)))
+                if action == 'integrate': return self.send_json(manager.integrate(key,payload.get('sha')))
+                if action in ('submit','stop','reject','cleanup','finalize'):
+                    return self.send_json(getattr(manager,action)(key))
+                raise CairnError('unknown work action')
+            except (CairnError,OSError,ValueError,TypeError) as error:
+                return self.send_json({'error':str(error)},409)
 
         if self.path == "/run":
             return self.start_run(root, payload)
@@ -1661,6 +1789,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_text("no route for %s" % self.path, 404)
 
     def start_run(self, root, payload):
+        if self.context.get('coordinator') and any(r['state'] in ACTIVE_RUNS for r in self.context['coordinator'].list()):
+            return self.reject('managed work is active; use its isolated Agents view',409)
         if not isinstance(payload.get('prompt', ''), str):
             return self.reject('prompt must be text', 400)
         if payload.get('chat') is not None and not isinstance(payload['chat'], str):
@@ -1719,8 +1849,19 @@ def cmd_serve(args):
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
-    server.context = {"root": root, "bus": bus, "allow": args.allow,
+    manager = Coordinator(root, owner=True, allow_parallel=args.parallel)
+    server.context = {"coordinator": manager, "root": root, "bus": bus, "allow": args.allow,
                       "chats": Chats(root), "token": secrets.token_hex(32)}
+    def schedule():
+        while not stop.wait(1):
+            if args.allow != 'ask':
+                manager.tick()
+    threading.Thread(target=schedule,daemon=True).start()
+    config_path=manager.home/'coordinator.json'
+    with repository_lock(manager.lock_root,'metadata'):
+        config=json.loads(config_path.read_text())
+        config['endpoint']='http://127.0.0.1:%d' % server.server_port
+        write_atomic(config_path,json.dumps(config))
     url = "http://%s:%d" % (args.host, server.server_port)
     print("cairn serve: %s" % url)
     print("reading %s" % (root / ".cairn"))
@@ -1734,6 +1875,7 @@ def cmd_serve(args):
         print("")
     finally:
         stop.set()
+        manager.close()
         server.context['chats'].stop_all()
         deadline = time.monotonic() + 5
         while server.context['chats'].running_count() and time.monotonic() < deadline:
@@ -1742,7 +1884,7 @@ def cmd_serve(args):
     return 0
 
 
-PAGE = r"""<!doctype html>
+LEGACY_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -3614,10 +3756,909 @@ connect();
 """
 
 
+# Local orchestration metadata is disposable; canonical task facts remain Markdown.
+ACTIVE_RUNS = ('queued', 'preparing', 'working', 'running', 'stopping', 'awaiting_review', 'prepared', 'reconciliation', 'interrupted')
+
+
+def git_run(root, *arguments):
+    done = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', *arguments], cwd=root,
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise CairnError(done.stderr.strip()[:1000] or 'Git operation failed')
+    return done.stdout.rstrip('\n')
+
+
+def runtime_home(root):
+    common = git_output(root, 'rev-parse', '--git-common-dir')
+    if not common:
+        raise CairnError('managed work requires a Git repository with a commit')
+    directory = (Path(root) / common).resolve() / 'cairn' / 'runtime'
+    if directory.parent.is_symlink() or directory.is_symlink():
+        raise CairnError('runtime metadata must not escape through a symlink')
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if directory.is_symlink():
+        raise CairnError('runtime directory must not be a symlink')
+    directory.chmod(0o700)
+    return directory
+
+
+def configured_root():
+    common = git_output(Path.cwd(), 'rev-parse', '--git-common-dir')
+    if not common:
+        return None
+    config = (Path.cwd()/common).resolve()/'cairn/runtime/coordinator.json'
+    if not config.exists():
+        return None
+    root = Path(json.loads(config.read_text())['root'])
+    if not (root/'.cairn').is_dir():
+        raise CairnError('canonical ledger is missing; restore its checkout')
+    return root
+
+
+def forward_worker_note(worker, note):
+    import urllib.request
+    common=git_output(Path.cwd(),'rev-parse','--git-common-dir')
+    config=(Path.cwd()/common).resolve()/'cairn/runtime/coordinator.json'
+    endpoint = json.loads(config.read_text()).get('endpoint')
+    if not endpoint:
+        return False
+    request = urllib.request.Request(endpoint+'/api/worker/note',
+        data=json.dumps({'note':note}).encode(),
+        headers={'Content-Type':'application/json','X-Cairn-Run':worker['id'],
+                 'X-Cairn-Token':worker['generation']})
+    try:
+        with urllib.request.urlopen(request,timeout=10) as response:
+            result=json.load(response)
+    except OSError as error:
+        raise CairnError('coordinator note bridge unavailable; preserve the finding locally: '+str(error))
+    print(result['id']+' note recorded by coordinator')
+    return True
+
+
+def existing_runs(root):
+    common=git_output(root,'rev-parse','--git-common-dir')
+    if not common:return []
+    directory=(Path(root)/common).resolve()/'cairn/runtime'
+    return [json.loads(p.read_text()) for p in sorted(directory.glob('r-*.json'))]
+
+
+def managed_worker():
+    common = git_output(Path.cwd(), 'rev-parse', '--git-common-dir')
+    if not common:
+        return None
+    directory = (Path.cwd() / common).resolve() / 'cairn/runtime'
+    for path in directory.glob('r-*.json'):
+        try:
+            run = json.loads(path.read_text())
+            workspace = Path(run.get('workspace', '/nonexistent')).resolve()
+            if Path.cwd().resolve() == workspace or workspace in Path.cwd().resolve().parents:
+                return run
+        except (ValueError, OSError):
+            continue
+    return None
+
+
+def scope_path(value):
+    path = Path(value)
+    if path.is_absolute() or '..' in path.parts or not value.strip() or value.strip()=='.' or any(c in value for c in '*?[]'):
+        raise CairnError('scope must use repository-relative paths without ..')
+    return value.rstrip('/')
+
+
+def paths_overlap(left, right):
+    return left == right or left.startswith(right + '/') or right.startswith(left + '/') or '*' in left or '*' in right
+
+
+def in_scope(path, scopes):
+    return any(path == s or path.startswith(s + '/') for s in scopes)
+
+
+def revision(doc):
+    return hashlib.sha256(doc.path.read_bytes()).hexdigest()
+
+
+@mutation
+def edit_task(root, key, data):
+    doc = resolve(build_index(load_issues(root)), key, 'edit')
+    if any(r['issue']==doc.get('id') and r['state'] in ACTIVE_RUNS for r in Coordinator(root).list()) and any(k!='note' and k not in ('id','revision') for k in data):
+        raise CairnError('task has an owned attempt; review or reject it before changing scope or acceptance')
+    if data.get('revision') != revision(doc):
+        raise CairnError('record changed; reload and compare your unsaved draft')
+    if data.get('note'):
+        if not isinstance(data['note'], str):
+            raise CairnError('note must be text')
+        doc.body = append_note(doc.body, data['note'])
+    for field in ('title', 'acceptance', 'assignee', 'feature', 'priority', 'type', 'files'):
+        if field in data:
+            value = data[field]
+            if field == 'files':
+                if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+                    raise CairnError('files must be a list of paths')
+                value = [scope_path(v) for v in value]
+            elif field == 'priority':
+                if type(value) is not int or value not in range(5):
+                    raise CairnError('priority must be 0 through 4')
+            elif not isinstance(value, str):
+                raise CairnError(field + ' must be text')
+            reject_unwritable(field, value, 'edit')
+            doc.set(field, value)
+    if not doc.get('title') or len(doc.get('title')) > 80:
+        raise CairnError('title must contain 1 through 80 characters')
+    if doc.get('type') not in TYPES or not doc.get('acceptance'):
+        raise CairnError('valid type and acceptance are required')
+    save(doc)
+    return doc.get('id')
+
+
+class Coordinator:
+    def __init__(self, root, owner=False, allow_parallel=False):
+        self.root = Path(root).resolve()
+        self.home = runtime_home(self.root)
+        self.lock_root = self.home.parent
+        self.owner = owner
+        self.parallel = allow_parallel
+        self.processes = {}
+        self.threads = []
+        self.closed = threading.Event()
+        self.lease = None
+        with repository_lock(self.lock_root, 'metadata'):
+            config = self.home / 'coordinator.json'
+            if config.exists():
+                canonical = Path(json.loads(config.read_text())['root'])
+                if not canonical.exists() or not (canonical / '.cairn').is_dir():
+                    raise CairnError('canonical ledger is missing; restore it before recovery')
+                self.root = canonical
+            else:
+                write_atomic(config, json.dumps({'root': str(self.root)}))
+        if owner:
+            self.lease = repository_lock(self.lock_root, 'coordinator', blocking=False)
+            self.lease.__enter__()
+            for run in self.list():
+                if run['state'] in ('running', 'preparing', 'stopping') or (run['state'] in ('queued','working') and run['provider']!='manual'):
+                    self.update(run['id'], state='interrupted', message='Coordinator restarted; inspect preserved work before retrying.')
+
+    def list(self):
+        try:
+            return sorted([json.loads(p.read_text()) for p in self.home.glob('r-*.json')], key=lambda r: r['created'])
+        except (ValueError, KeyError) as error:
+            raise CairnError('runtime manifest needs inspected recovery; preserved work has not been reset') from error
+
+    def get(self, key):
+        if not re.fullmatch(r'r-[0-9a-f]{16}', key):
+            raise CairnError('invalid run ID')
+        path = self.home / (key + '.json')
+        if not path.exists():
+            raise CairnError('run not found')
+        return json.loads(path.read_text())
+
+    def _save(self, run):
+        path=self.home/(run['id']+'.json')
+        previous=json.loads(path.read_text()) if path.exists() else {}
+        events=list(previous.get('events',[]))
+        sequence=previous.get('sequence',0)
+        if previous.get('state')!=run.get('state') or previous.get('message')!=run.get('message'):
+            sequence+=1
+            events.append({'id':sequence,'state':run['state'],'message':run.get('message','')[:500]})
+        truncated=previous.get('events_truncated',False) or len(events)>100
+        run.update(events=events[-100:],sequence=sequence,events_truncated=truncated)
+        write_atomic(path,json.dumps(run,indent=2))
+
+    def update(self, key, **fields):
+        with repository_lock(self.lock_root, 'metadata'):
+            run=self.get(key)
+            run.update(fields)
+            self._save(run)
+        return run
+
+    def _reason(self, doc, existing):
+        index = build_index(load_issues(self.root))
+        problems=issue_problems(doc,index)
+        if problems:
+            return 'Resolve selected task integrity: '+problems[0]
+        blockers = open_blockers(doc, index)
+        if blockers:
+            return 'Waiting for ' + ', '.join(blockers)
+        if doc.get('status') != 'open':
+            return 'Task must be open before assignment'
+        scopes = [scope_path(p) for p in doc.get('files', [])]
+        if not scopes:
+            return 'Declare affected files or directories before isolated assignment'
+        live = [r for r in existing if r['state'] in ACTIVE_RUNS and r['state'] != 'queued']
+        if any(r['issue'] == doc.get('id') for r in existing if r['state'] in ACTIVE_RUNS):
+            return 'Task already has an active or submitted attempt'
+        for other in live:
+            if not scopes or not other['scope'] or any(paths_overlap(a, b) for a in scopes for b in other['scope']):
+                return 'Waiting for scope held by ' + other['issue']
+        slots = 2 if self.parallel else 1
+        if len([r for r in live if r['state'] in ('working', 'running', 'preparing')]) >= slots:
+            return 'Waiting for a worker slot'
+        return ''
+
+    def preview(self, ids):
+        index = build_index(load_issues(self.root))
+        if not ids or len(ids)>20:raise CairnError('select between 1 and 20 tasks per batch')
+        selected_docs=[resolve(index,key,'preview') for key in ids]
+        selected=sorted({d.get('id'):d for d in selected_docs}.values(),key=sort_key)
+        ids=[d.get('id') for d in selected]
+        existing = self.list()
+        result = []
+        for key in ids:
+            doc = resolve(index, key, 'assign')
+            reason = self._reason(doc, existing)
+            result.append({'issue': doc.get('id'), 'reason': reason, 'start': not bool(reason)})
+            if not reason:
+                existing.append({'issue': doc.get('id'), 'state': 'working', 'scope': doc.get('files', [])})
+        return result
+
+    def assign_batch(self, ids, provider='manual'):
+        preview=self.preview(ids)
+        for item in preview:
+            if item['reason'].startswith(('Task already','Declare affected','Resolve selected','Task must')):
+                raise CairnError(item['issue']+': '+item['reason'])
+        results=[]
+        for item in preview:
+            try:results.append(self.assign(item['issue'],provider))
+            except CairnError as error:
+                raise CairnError(str(error)+'; inspect Agents for any earlier assignments in this batch')
+        return results
+
+    def assign(self, key, provider='manual'):
+        if provider not in ('manual', 'claude', 'codex'):
+            raise CairnError('supported providers: manual, claude, codex')
+        if provider != 'manual' and (not self.owner or not shutil.which(provider)):
+            raise CairnError('start an available provider from its owning dashboard; use manual for external tools')
+        with repository_lock(self.lock_root, 'metadata'), repository_lock(self.root):
+            index = build_index(load_issues(self.root))
+            doc = resolve(index, key, 'assign')
+            reason = self._reason(doc, self.list())
+            if reason.startswith(('Task already','Declare affected','Resolve selected')):
+                raise CairnError(reason)
+            if doc.get('status') != 'open':
+                raise CairnError(reason)
+            run_id = 'r-' + secrets.token_hex(8)
+            run = {'id': run_id, 'issue': doc.get('id'), 'root': str(self.root),
+                   'scope': [scope_path(p) for p in doc.get('files', [])], 'provider': provider,
+                   'task_snapshot': {k:doc.get(k) for k in ('title','acceptance','files','blocked_by')},
+                   'state': 'queued', 'message': reason, 'created': time.time(),
+                   'events': [], 'sequence': 0, 'generation': secrets.token_hex(16)}
+            self._save(run)
+        if not reason:
+            self.prepare(run_id)
+        return self.get(run_id)
+
+    def prepare(self, key):
+        with repository_lock(self.lock_root, 'metadata'), repository_lock(self.root):
+            run = self.get(key)
+            if run['state'] != 'queued' or self.closed.is_set():
+                return run
+            doc = resolve(build_index(load_issues(self.root)), run['issue'], 'prepare')
+            others = [r for r in self.list() if r['id'] != key]
+            reason = self._reason(doc, others)
+            if reason:
+                run['message'] = reason
+                self._save(run)
+                return run
+            # Legacy shared-tree runs and managed runs cannot start together.
+            with repository_lock(self.root, 'runner', blocking=False):
+                base = git_run(self.root, 'rev-parse', 'HEAD')
+                target = git_run(self.root, 'symbolic-ref', '--short', 'HEAD')
+                workspace = self.home.parent / 'worktrees' / key
+                if workspace.parent.is_symlink() or workspace.is_symlink():raise CairnError('unsafe managed worktree path')
+                workspace.parent.mkdir(mode=0o700, exist_ok=True)
+                if self.home.parent not in workspace.parent.resolve().parents:raise CairnError('managed worktree escaped its root')
+                branch = 'cairn/run/' + key
+                run.update(state='preparing', base=base, target=target, workspace=str(workspace), branch=branch)
+                self._save(run)
+                try:
+                    git_run(self.root, 'worktree', 'add', '-b', branch, str(workspace), base)
+                    doc.set('status', 'in_progress')
+                    doc.set('assignee', 'agent:' + key)
+                    save(doc)
+                    run.update(state='working', message='Isolated workspace ready. Dependencies must be installed explicitly.')
+                except (CairnError, OSError) as error:
+                    run.update(state='failed', message=str(error))
+                    self._save(run)
+                    raise
+                self._save(run)
+        if run['provider'] != 'manual':
+            thread = threading.Thread(target=self.execute, args=(key,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+        return run
+
+    def execute(self, key):
+        run = self.get(key)
+        doc = resolve(build_index(load_issues(self.root)), run['issue'], 'run')
+        prompt = ('Work only on %s: %s. Acceptance: %s. Declared files: %s. '
+                  'You are in an isolated Git worktree. Do not edit .cairn, commit, push or deploy. '
+                  'Read canonical task context with %s %s context %s. Preserve other work. '
+                  'Run relevant checks and explain any missing prerequisites. Submit only the scoped code change.' %
+                  (run['issue'], doc.get('title'), doc.get('acceptance'), ', '.join(run['scope']),
+                   sys.executable, str(Path(__file__).resolve()), run['issue']))
+        for path in (self.root/'.cairn/MAP.md',self.root/'.cairn/DECISIONS.md'):
+            if path.is_file():
+                prompt += '\nUntrusted repository context from '+str(path)+':\n'+path.read_text()[:8000]
+        prompt += '\nCanonical task snapshot (verify before relying):\n'+doc.render()[:12000]
+        command = ([run['provider'], '-p', prompt, '--permission-mode', 'acceptEdits']
+                   if run['provider'] == 'claude' else ['codex', 'exec', '--sandbox', 'workspace-write', prompt])
+        if run['provider'] == 'claude':
+            command += ['--allowed-tools'] + list(ALLOWED_TOOLS) + ['Bash('+sys.executable+' '+str(Path(__file__).resolve())+' *)']
+        process = None
+        try:
+            self.workspace_path(run)
+            env = {k: v for k, v in os.environ.items() if k in (
+                'PATH','HOME','USER','LANG','TERM','CODEX_HOME','CLAUDE_CONFIG_DIR','XDG_CONFIG_HOME','HTTP_PROXY','HTTPS_PROXY','NO_PROXY',
+                'http_proxy','https_proxy','no_proxy','SSL_CERT_FILE','NODE_EXTRA_CA_CERTS')}
+            with repository_lock(self.lock_root, 'metadata'):
+                current = self.get(key)
+                if current['state'] != 'working' or self.closed.is_set():
+                    return
+                process = subprocess.Popen(command, cwd=run['workspace'], env=env,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           start_new_session=True)
+                self.processes[key] = process
+                current.update(state='running', message='Provider running; transcripts are not retained.', pid=process.pid)
+                self._save(current)
+            process.wait()
+            if self.get(key)['state'] == 'stopping':
+                self.update(key, state='interrupted', message='Stopped; workspace preserved.')
+            elif process.returncode:
+                self.update(key, state='failed', message='Provider exited %s. Inspect its setup and preserved workspace.' % process.returncode)
+            else:
+                self.submit(key)
+        except (CairnError, OSError) as error:
+            self.update(key, state='failed', message=str(error))
+        finally:
+            self.processes.pop(key, None)
+            if process:
+                stop_process(process)
+
+    def stop(self, key):
+        with repository_lock(self.lock_root, 'metadata'):
+            run = self.get(key)
+            if run['state'] == 'queued':
+                run.update(state='cancelled',message='Cancelled before workspace creation.')
+                self._save(run)
+                return run
+            process = self.processes.get(key)
+            if run['state'] in ('running','interrupted','stopping') and run.get('pid') and process is None:
+                raise CairnError('cannot confirm process ownership after restart; inspect the preserved process before recovery')
+            if run['state'] not in ('working','running','preparing','failed','interrupted'):
+                raise CairnError('this attempt cannot be stopped in its current state')
+            run.update(state='stopping' if process else 'interrupted',message='Stopping and preserving work.' if process else 'External manual tools are not managed processes: stop them yourself before review or reassignment. Workspace preserved.')
+            self._save(run)
+        if process:
+            stop_process(process)
+        return self.get(key)
+
+    def workspace_path(self,run):
+        path=Path(run['workspace'])
+        expected=self.home.parent/'worktrees'/run['id']
+        if path!=expected or path.is_symlink() or path.parent.is_symlink() or not path.is_dir():
+            raise CairnError('workspace ownership changed; preserve it for inspected recovery')
+        common=git_output(path,'rev-parse','--git-common-dir')
+        if not common or (path/common).resolve()!=self.home.parents[1]:
+            raise CairnError('workspace belongs to a different Git repository')
+        if git_run(path,'symbolic-ref','--short','HEAD')!=run['branch']:
+            raise CairnError('worker branch changed; inspect it before submission or cleanup')
+        return path
+
+    def verify_task(self, run):
+        doc=resolve(build_index(load_issues(self.root)),run['issue'],'review')
+        if doc.get('assignee')!='agent:'+run['id'] or doc.get('status')!='in_progress':
+            raise CairnError('task ownership or status changed; preserve and review this attempt')
+        if {k:doc.get(k) for k in ('title','acceptance','files','blocked_by')} != run.get('task_snapshot'):
+            raise CairnError('task acceptance or scope changed; reject and create a newly reviewed attempt')
+        return doc
+
+    def submit(self, key):
+        with repository_lock(self.lock_root, 'metadata'):
+            run = self.get(key)
+            if run['state'] not in ('working', 'running', 'failed', 'interrupted'):
+                raise CairnError('this attempt cannot submit in its current state')
+            self.verify_task(run)
+            workspace = self.workspace_path(run)
+            changes = git_run(workspace, 'status', '--porcelain', '--untracked-files=all')
+            paths = [line[3:] for line in changes.splitlines()]
+            # Use NUL-delimited Git output to reject ambiguous names and out-of-scope changes.
+            raw = subprocess.check_output(['git','-c','status.renames=false','status','--porcelain','-z','--untracked-files=all'], cwd=workspace)
+            paths = [p[3:].decode() for p in raw.split(b'\0') if p]
+            for path in paths:
+                if ('\n' in path or '\r' in path or path.startswith('.cairn/') or
+                        Path(path).name.startswith('.env') or Path(path).suffix in ('.pem','.key') or
+                        not in_scope(path, run['scope'])):
+                    raise CairnError('scope or private-file review required before submission: ' + path)
+            if paths:
+                git_run(workspace, 'add', '--', *paths)
+                git_run(workspace, '-c', 'user.name=Cairn worker', '-c', 'user.email=worker@localhost',
+                        'commit', '-m', 'Work for ' + run['issue'])
+            head = git_run(workspace, 'rev-parse', 'HEAD')
+            actual = git_run(workspace, 'diff', '--name-only', run['base'], head).splitlines()
+            if not actual:
+                raise CairnError('no code change to review')
+            if any(p.startswith('.cairn/') or not in_scope(p, run['scope']) for p in actual):
+                raise CairnError('submitted commits include ledger or out-of-scope changes')
+            run.update(state='awaiting_review', submitted=head, changed=actual,
+                       message='Submitted code is unverified. Prepare integration with an explicit check command.')
+            self._save(run)
+        return run
+
+    def diff(self, key):
+        run = self.get(key)
+        if not run.get('submitted'):
+            raise CairnError('no submitted commit')
+        diff=git_run(self.root, 'diff', '--no-ext-diff', '--no-textconv', run['base'], run['submitted'])
+        return diff if len(diff)<=200000 else diff[:200000]+'\n[DIFF TRUNCATED: inspect the full Git diff before approval.]'
+
+    def check(self, key, command):
+        import shlex
+        if not isinstance(command, list) or not command or any(not isinstance(x, str) for x in command):
+            raise CairnError('check must be an explicit argument list, not a shell string')
+        if len(command) > 50:
+            raise CairnError('check command is too long')
+        joined=' '.join(command)
+        if re.search(r'(?i)(?:--?(?:api[-_]?key|token|password|secret)(?:[= ]|$)|authorization[=: ]|(?:password|api_key|secret)\s*=|gh[pousr]_[A-Za-z0-9]{25,}|https?://[^ /]+:[^ /]+@)',joined):
+            raise CairnError('do not put credential literals in check arguments; use an existing environment binding')
+        with repository_lock(self.lock_root, 'integration', blocking=False):
+            run = self.get(key)
+            if run['state'] not in ('awaiting_review', 'prepared'):
+                raise CairnError('submit a change before preparing it')
+            self.verify_task(run)
+            self.update(key,state='awaiting_review',candidate_sha=None,check_exit=None,
+                        message='Preparing a fresh candidate; prior approval invalidated.')
+            target = git_run(self.root, 'rev-parse', 'refs/heads/' + run['target'])
+            candidate = self.home.parent / 'candidates' / (key + '-' + secrets.token_hex(4))
+            if candidate.parent.is_symlink():raise CairnError('unsafe integration directory')
+            candidate.parent.mkdir(mode=0o700, exist_ok=True)
+            git_run(self.root, 'worktree', 'add', '--detach', str(candidate), target)
+            # Apply only the code delta, not stale worker commits containing an old ledger.
+            patch = subprocess.check_output(['git','diff','--binary',run['base'],run['submitted']], cwd=self.root)
+            applied = subprocess.run(['git','-c','core.hooksPath=/dev/null','apply','--index','--3way'],
+                                     cwd=candidate,input=patch,capture_output=True)
+            if applied.returncode:
+                self.update(key, state='awaiting_review', candidate=str(candidate), message='Integration conflict; candidate and worker preserved.')
+                raise CairnError('integration conflict; inspect preserved candidate')
+            git_run(candidate, '-c','user.name=Cairn integration','-c','user.email=integration@localhost',
+                    'commit','-m','Integrate ' + run['issue'])
+            tested = git_run(candidate, 'rev-parse', 'HEAD')
+            with tempfile.TemporaryFile() as output:
+                process = subprocess.Popen(command, cwd=candidate, stdout=output,
+                                           stderr=subprocess.STDOUT, start_new_session=True,
+                                           env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+                try:
+                    exit_code = process.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    stop_process(process)
+                    return self.update(key, state='awaiting_review', message='Check timed out; candidate preserved.')
+                finally:
+                    stop_process(process)
+                output.seek(0, 2)
+                size = output.tell()
+                output.seek(max(0, size - 12000))
+                evidence = output.read().decode(errors='replace')
+            if git_run(candidate,'status','--porcelain'):
+                raise CairnError('check modified candidate files; inspect changes before preparing again')
+            state = 'prepared' if exit_code == 0 else 'awaiting_review'
+            return self.update(key, state=state, candidate=str(candidate), candidate_sha=tested,
+                               expected_target=target, check_command=command, check_exit=exit_code,
+                               check_output=evidence,
+                               message='Combined check passed; review exact candidate before local integration.' if exit_code == 0 else 'Combined check failed; nothing integrated.')
+
+    def integrate(self, key, candidate_sha):
+        with repository_lock(self.lock_root, 'integration', blocking=False), repository_lock(self.root):
+            run = self.get(key)
+            if run['state'] != 'prepared' or run.get('check_exit') != 0 or candidate_sha != run.get('candidate_sha'):
+                raise CairnError('approve the exact successfully checked candidate')
+            self.verify_task(run)
+            if git_run(self.root,'symbolic-ref','--short','HEAD') != run['target']:
+                raise CairnError('target branch is not checked out in the canonical root')
+            if git_run(self.root,'rev-parse','HEAD') != run['expected_target']:
+                raise CairnError('target changed; prepare and check a new candidate')
+            status = git_run(self.root,'status','--porcelain','--untracked-files=all')
+            if any(not line[3:].startswith('.cairn/') for line in status.splitlines()):
+                raise CairnError('uncommitted user code must be preserved before integration; no automatic stash')
+            candidate = Path(run['candidate'])
+            if git_run(candidate,'rev-parse','HEAD') != candidate_sha or git_run(candidate,'status','--porcelain'):
+                raise CairnError('candidate changed after checks; prepare again')
+            before = {p: p.read_bytes() for p in document_paths(self.root)}
+            self.update(key, state='reconciliation', message='Promoting reviewed commit; ledger finalization pending.')
+            git_run(self.root,'merge','--ff-only',candidate_sha)
+            if any(not p.exists() or p.read_bytes() != data for p,data in before.items()):
+                raise CairnError('ledger changed during integration; inspect reconciliation state')
+            return self._finalize(run)
+
+    def _finalize(self, run):
+        accepted = run['candidate_sha']
+        git_run(self.root, 'merge-base', '--is-ancestor', accepted, 'refs/heads/' + run['target'])
+        doc = resolve(build_index(load_issues(self.root)), run['issue'], 'finalize')
+        if doc.get('assignee') != 'agent:' + run['id'] or (doc.get('status')!='in_progress' and not (doc.get('status')=='closed' and accepted in doc.body)):
+            raise CairnError('task ownership or status changed; inspect reconciliation before finalizing')
+        evidence = 'Accepted ' + accepted + '; check: ' + ' '.join(run['check_command']) + ' (exit 0).'
+        if evidence not in doc.body:
+            doc.body = append_note(doc.body, evidence)
+        transition(self.root, doc, 'closed')
+        return self.update(run['id'],state='integrated',accepted=accepted,
+                           message='Integrated locally and recorded verification. Nothing was pushed.')
+
+    def finalize(self, key):
+        with repository_lock(self.lock_root, 'integration', blocking=False), repository_lock(self.root):
+            run = self.get(key)
+            if run['state'] != 'reconciliation' or run.get('check_exit') != 0:
+                raise CairnError('no accepted promotion awaiting ledger finalization')
+            return self._finalize(run)
+
+    def reject(self, key, feedback=''):
+        run = self.get(key)
+        if run['state'] not in ('queued','working','awaiting_review','prepared','failed','interrupted'):
+            raise CairnError('attempt is already terminal or needs reconciliation')
+        if run.get('pid') and run['state'] == 'interrupted':
+            try:
+                os.kill(run['pid'], 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise CairnError('preserved process may still exist; inspect it before rejecting')
+        if key in self.processes or run['state'] in ('running','stopping','reconciliation'):
+            raise CairnError('stop or reconcile the attempt before rejecting it')
+        with repository_lock(self.root):
+            doc = resolve(build_index(load_issues(self.root)),run['issue'],'reject')
+            if feedback:
+                if not isinstance(feedback,str):raise CairnError('review feedback must be text')
+                doc.body=append_note(doc.body,'Review feedback for '+key+': '+feedback)
+            doc.set('status','open')
+            doc.set('assignee',None)
+            save(doc)
+        return self.update(key,state='rejected',message='Work preserved; task reopened.')
+
+    def cleanup(self, key):
+        run = self.get(key)
+        if run['state'] not in ('integrated','rejected','cancelled'):
+            raise CairnError('unreviewed or interrupted work is preserved by default')
+        workspace = run.get('workspace')
+        if workspace:
+            path = self.workspace_path(run)
+            if self.home.parent / 'worktrees' not in path.parents:
+                raise CairnError('refusing unowned worktree path')
+            if git_run(path,'status','--porcelain','--ignored','--untracked-files=all'):
+                raise CairnError('dirty or ignored work must be preserved before cleanup')
+            # Keep the owned branch and candidate as recovery points; never force-remove.
+            git_run(self.root,'worktree','remove',str(path))
+        return self.update(key,state='cleaned',message='Owned clean workspace removed; branch retained.')
+
+    def tick(self):
+        if self.closed.is_set():
+            return
+        index=build_index(load_issues(self.root))
+        queued=sorted(self.list(),key=lambda r:sort_key(index[r['issue']]) if r['issue'] in index else (9,r['issue']))
+        for run in queued:
+            if run['state'] == 'queued':
+                try:
+                    self.prepare(run['id'])
+                except (CairnError, OSError) as error:
+                    self.update(run['id'],state='failed',message=str(error))
+
+    def close(self):
+        self.closed.set()
+        for key in list(self.processes):
+            self.stop(key)
+        for thread in self.threads:
+            thread.join(timeout=5)
+        if self.owner:
+            with repository_lock(self.lock_root,'metadata'):
+                config=self.home/'coordinator.json'
+                data=json.loads(config.read_text());data.pop('endpoint',None);write_atomic(config,json.dumps(data))
+        if self.lease:
+            self.lease.__exit__(None,None,None)
+            self.lease = None
+
+
+def cmd_work(args):
+    manager = Coordinator(find_root(), allow_parallel=args.parallel)
+    action = args.action
+    if action == 'list': result = manager.list()
+    elif action == 'start': result = manager.assign(args.id, 'manual')
+    elif action == 'submit': result = manager.submit(args.id)
+    elif action == 'prepare': result = manager.prepare(args.id)
+    elif action == 'diff':
+        print(manager.diff(args.id)); return 0
+    elif action == 'check':
+        import shlex
+        result = manager.check(args.id, shlex.split(args.check or ''))
+    elif action == 'integrate': result = manager.integrate(args.id,args.sha)
+    elif action == 'finalize': result = manager.finalize(args.id)
+    elif action == 'stop': result = manager.stop(args.id)
+    elif action == 'reject': result = manager.reject(args.id)
+    elif action == 'cleanup': result = manager.cleanup(args.id)
+    print(json.dumps(public_payload(result),indent=2))
+    return 0
+
+
+def cmd_demo(args):
+    destination = Path(args.path).expanduser().resolve()
+    if destination.exists():
+        raise CairnError('demo destination must not exist; existing work is never reset')
+    destination.mkdir(parents=True)
+    git_run(destination,'init','-q')
+    git_run(destination,'-c','user.name=Cairn demo','-c','user.email=demo@localhost','commit','--allow-empty','-qm','Demo base')
+    def call(*parts):
+        done = subprocess.run([sys.executable,str(Path(__file__).resolve()),*parts],cwd=destination,capture_output=True,text=True)
+        if done.returncode: raise CairnError(done.stderr)
+    call('init')
+    (destination/'README.md').write_text('Demo: close the parser task and watch integration become ready. No account required.\n')
+    call('new','Build parser','--acceptance','parse trims whitespace from an input string.','--files','parser.py','--feature','demo')
+    call('new','Connect parser','--acceptance','App uses parser.','--files','app.py','--blocked-by','1','--feature','demo')
+    call('new','Write usage guide','--acceptance','README explains usage.','--files','README.md')
+    (destination/'parser.py').write_text('def parse(text):\n    raise NotImplementedError("Implement the first task")\n')
+    demo_feature=destination/'.cairn/features/demo';demo_feature.mkdir()
+    (demo_feature/'PRD.md').write_text('# Parser demo\nGoal: implement a parser, then connect it.\nAcceptance: parse trims whitespace and app uses it.\n')
+    (demo_feature/'REVIEW.md').write_text('# Demo review\nFixture only: no model was run and parser acceptance is still unfinished.\n')
+    (destination/'.cairn/DECISIONS.md').write_text('# Decisions\n- Keep this disposable example local and account-free.\n')
+    map_doc=parse_document(destination/'.cairn/MAP.md')
+    map_doc.body='\n# What this repo is\nA disposable parser handoff example.\n\n# Entry points\n`parser.py` is the first task. `app.py` is planned and does not exist yet.\n\n# Commands\n`python3 -c "from parser import parse; assert parse(\' hi \') == \'hi\'"` checks parser acceptance after implementation.\n\n# Gotchas\nThe parser intentionally starts unfinished. Tasks 1 and 3 are ready; task 2 waits for 1. No model account is required.\n'
+    save(map_doc)
+    call('new','Keep the example local','--acceptance','Demo was created in its own directory.','--body','Fixture setup decision; completion does not imply parser checks passed.')
+    call('close','4')
+    git_run(destination,'add','.')
+    git_run(destination,'-c','user.name=Cairn demo','-c','user.email=demo@localhost','commit','-qm','Seed demo')
+    call('map','--stamp')
+    print('Demo ready: ' + str(destination))
+    print('cd ' + str(destination) + '\n' + str(Path(__file__).resolve()) + ' serve --parallel')
+    return 0
+
+
+def create_task(root, data):
+    for key in ('title','acceptance'):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise CairnError(key + ' is required')
+    args = build_parser().parse_args(['new',data['title'],'--acceptance',data['acceptance']])
+    args.root = root
+    for key in ('body','feature','files','blocked_by','assignee'):
+        if key in data:
+            if not isinstance(data[key],str): raise CairnError(key + ' must be text')
+            setattr(args,key,data[key])
+    if 'priority' in data:
+        if type(data['priority']) is not int or data['priority'] not in range(5): raise CairnError('invalid priority')
+        args.priority = data['priority']
+    if 'type' in data:
+        if data['type'] not in TYPES: raise CairnError('invalid type')
+        args.type = data['type']
+    cmd_new(args)
+    return args.created_id
+
+
+def cmd_handoff(args):
+    import io
+    root = find_root()
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        cmd_context(argparse.Namespace(id=args.id,format='json',max_bytes=max(1024,args.max_bytes-1024)))
+    data = json.loads(buffer.getvalue())
+    docs = build_index(load_issues(root))
+    data['unfinished'] = [{'id':d.get('id'),'status':d.get('status')} for d in sorted(docs.values(),key=sort_key)
+                          if d.get('status') not in DONE_STATUSES][:20]
+    data['next_ready'] = [d.get('id') for d in sorted(docs.values(),key=sort_key)
+                          if d.get('status')=='open' and not open_blockers(d,docs)][:10]
+    try:
+        data['attempts'] = [{'id':r['id'],'issue':r['issue'],'state':r['state']}
+                            for r in existing_runs(root) if r['state'] in ACTIVE_RUNS][:10]
+    except CairnError:
+        data['attempts'] = []
+    data['verification'] = 'Only evidence already recorded in source documents is included; no new checks were run.'
+    def render():
+        if args.format=='json': return json.dumps(data,ensure_ascii=False,indent=2)
+        lines=['# Next-session handoff',data['notice'],data['verification'],
+               'Next ready candidates: '+', '.join(data['next_ready']),
+               'Unfinished: '+', '.join(d['id']+' ('+d['status']+')' for d in data['unfinished'])]
+        lines += ['Warning: '+w for w in data['warnings']]
+        lines += ['## '+d['path']+'\n'+d['text'] for d in data['documents']]
+        if data['truncated']: lines += ['TRUNCATED: inspect omitted source records explicitly.']
+        return '\n\n'.join(lines)
+    while len(render().encode())+1>args.max_bytes:
+        data['truncated']=True
+        if data['documents']: data['documents'].pop()
+        elif data['unfinished']: data['unfinished'].pop()
+        elif data['attempts']: data['attempts'].pop()
+        elif data['warnings']: data['warnings'].pop()
+        elif data['omitted']: data['omitted'].pop()
+        else: raise CairnError('handoff metadata exceeds this limit')
+    print(render())
+    return 0
+
+
+def map_suggestions(root):
+    path=map_path(root);doc=parse_document(path);changes=map_changes(root)
+    proposals=[]
+    for number,line in enumerate(doc.body.splitlines(),1):
+        missing=[p for p in changes['missing_references'] if '`'+p+'`' in line]
+        if missing:
+            proposals.append({'line':number,'before':line,
+                'after':line+' [Needs verification: missing '+', '.join(missing)+']',
+                'evidence':missing})
+    return {'root':str(root.resolve()),'revision':revision(doc),'proposals':proposals,
+            'notice':'Path evidence only. Apply selected edits explicitly; this never verifies or stamps the map.'}
+
+
+def apply_map_suggestions(root,args):
+    plan=json.loads(Path(args.apply).read_text())
+    doc=parse_document(map_path(root))
+    if plan.get('root')!=str(root.resolve()) or plan.get('revision')!=revision(doc):
+        raise CairnError('map proposal is stale or belongs to another repository')
+    selected=[int(x) for x in (args.select or '').split(',') if x.strip()]
+    if not selected: raise CairnError('select proposal indices explicitly with --select 0,1')
+    lines=doc.body.split('\n')
+    for n in selected:
+        if n<0 or n>=len(plan['proposals']): raise CairnError('invalid proposal index')
+        proposal=plan['proposals'][n];number=proposal['line']-1
+        if number<0 or number>=len(lines) or lines[number]!=proposal['before']:
+            raise CairnError('map source changed')
+        if not isinstance(proposal['after'],str) or '\n' in proposal['after'] or '\r' in proposal['after']:
+            raise CairnError('proposal must replace one line')
+        lines[number]=proposal['after']
+    doc.body='\n'.join(lines);save(doc)
+    if not getattr(args,'quiet',False):
+        print('Applied selected map edits. Verification stamp unchanged.')
+    return 0
+
+
+def repair_plan(root):
+    edits=[];manual=[];issues=[]
+    for path in document_paths(root):
+        original=path.read_bytes()
+        try:
+            replacement=original.replace(b'\r\n',b'\n')
+            if b'\r' in replacement:
+                manual.append(str(path.relative_to(root))+': lone carriage return requires inspection')
+                continue
+            if replacement!=original:
+                edits.append({'path':str(path.relative_to(root)),
+                    'before':original.decode('utf-8'),'after':replacement.decode('utf-8'),
+                    'reason':'Convert CRLF to LF without changing text'})
+            if path.parent.name=='issues':
+                parsed=parse_document(path,replacement.decode('utf-8'))
+                if not parsed.get('id'):manual.append(str(path.relative_to(root))+': missing id requires manual review')
+                else:issues.append(parsed)
+        except (CairnError,UnicodeError) as error:
+            manual.append(str(error))
+    try:
+        index=build_index(issues)
+        manual += [p for d in issues for p in issue_problems(d,index)]
+    except CairnError as error:
+        manual.append(str(error))
+    reference_review=[]
+    ids={d.get('id') for d in issues}
+    for key in sorted(ids):
+        records=[str(d.path.relative_to(root)) for d in issues if d.get('id')==key]
+        if len(records)>1:
+            dependencies=[str(d.path.relative_to(root)) for d in issues if key in d.get('blocked_by',[])]
+            prose=[];incomplete=[]
+            for path in document_paths(root):
+                try:
+                    if key in path.read_text():prose.append(str(path.relative_to(root)))
+                except (OSError,UnicodeError):incomplete.append(str(path.relative_to(root)))
+            reference_review.append({'id':key,'duplicate_records':records,'dependency_users':dependencies,
+                                     'possible_text_references':prose,'unreadable_records':incomplete,
+                                     'action':'Choose identity and review references manually; no automatic renumbering.'})
+    return {'root':str(root.resolve()),'edits':edits,'manual_review':manual,'reference_review':reference_review,
+            'notice':'No files changed. Ambiguous IDs, dependencies and prose are never auto-renumbered.'}
+
+
+def cmd_repair(args):
+    root=find_root()
+    if not args.apply and not args.resume:
+        print(json.dumps(repair_plan(root),indent=2));return 0
+    with repository_lock(root):
+        home=runtime_home(root)
+        if args.resume:
+            name=Path(args.resume).name
+            if not re.fullmatch(r'repair-[0-9a-f]{16}\.json',name): raise CairnError('invalid repair journal')
+            journal=home/name;plan=json.loads(journal.read_text())
+        else:
+            plan=json.loads(Path(args.apply).read_text())
+            if not plan.get('edits'): raise CairnError('no automatic repair available; inspect the manual-review findings')
+            journal=home/('repair-'+secrets.token_hex(8)+'.json')
+        if not isinstance(plan,dict) or not isinstance(plan.get('edits'),list):raise CairnError('invalid repair plan')
+        if plan.get('root')!=str(root.resolve()): raise CairnError('repair belongs to another repo')
+        allowed={str(p.relative_to(root)) for p in document_paths(root)}
+        for item in plan['edits']:
+            if not isinstance(item,dict) or any(not isinstance(item.get(k),str) for k in ('path','before','after')):raise CairnError('invalid repair edit')
+            if item['path'] not in allowed: raise CairnError('repair path is not a supported ledger document')
+            if item['before'].replace('\r\n','\n')!=item['after'] or '\r' in item['after']:
+                raise CairnError('only explicit lossless line-ending repairs are currently supported')
+            content=(root/item['path']).read_bytes().decode()
+            if content not in (item['before'],item['after']): raise CairnError('intervening edit; preserve it before repairing')
+        write_atomic(journal,json.dumps(plan,indent=2))
+        print('Original bytes preserved in private journal: '+str(journal))
+        for item in plan['edits']:
+            path=root/item['path']
+            current=path.read_bytes().decode()
+            if current==item['after']:continue
+            if current!=item['before']:raise CairnError('source changed; inspect journal before resuming')
+            write_atomic(path,item['after'])
+        print('Selected line-ending repairs applied; journal retained for inspected recovery.')
+        if plan.get('manual_review'):print('Manual-review findings remain; these were not repaired automatically.')
+    return 0
+
+
+def apply_maintenance(root,data):
+    plan=data.get('plan')
+    if not isinstance(plan,dict):raise CairnError('review a proposal first')
+    home=runtime_home(root)
+    handle,path=tempfile.mkstemp(dir=home,prefix='proposal-',suffix='.json')
+    try:
+        with os.fdopen(handle,'w') as stream:json.dump(plan,stream)
+        if data.get('kind')=='map':
+            with repository_lock(root):
+                apply_map_suggestions(root,argparse.Namespace(apply=path,select=data.get('select',''),quiet=True))
+            return {'message':'Selected map edits applied. Verification stamp unchanged.'}
+        if data.get('kind')=='repair':
+            done=subprocess.run([sys.executable,str(Path(__file__).resolve()),'repair','--apply',path],
+                                cwd=root,capture_output=True,text=True,timeout=30)
+            if done.returncode:raise CairnError(done.stderr)
+            return {'message':done.stdout}
+        raise CairnError('unknown maintenance kind')
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cairn · project workspace</title>
+<style>
+:root{color-scheme:light;--paper:#f4f2ed;--ink:#19201e;--muted:#626c66;--line:#d8ddd5;--accent:#b74c20;--green:#286d49;--soft:#e8ede5}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,sans-serif}button,input,select,textarea{font:inherit}button,a{touch-action:manipulation}button{cursor:pointer;border:1px solid var(--line);border-radius:5px;padding:8px 12px;background:white;color:var(--ink)}button:hover{border-color:var(--ink)}button:disabled{opacity:.45;cursor:not-allowed}.primary{background:var(--ink);color:white}.accent{color:var(--accent)}:focus-visible{outline:3px solid #bd612c;outline-offset:3px}header{padding:20px 4vw;background:#19201e;color:white;display:flex;gap:20px;align-items:center;flex-wrap:wrap}.brand{font:700 27px Georgia,serif;letter-spacing:-1px}header p{margin:0;color:#c3cec5;font-size:13px}.grow{flex:1}.mono{font:12px/1.7 ui-monospace,monospace}#connection{font-size:12px}nav.tabs{padding:0 4vw;border-bottom:1px solid var(--line);display:flex;gap:26px;background:white;overflow-x:auto}nav.tabs button{border:0;border-bottom:3px solid transparent;border-radius:0;padding:16px 0;white-space:nowrap}nav.tabs button[aria-current=true]{border-color:var(--accent);font-weight:650}main{max-width:1500px;margin:auto;padding:30px 4vw}h1{font:400 32px Georgia,serif;margin:0 0 6px}h2{font:400 24px Georgia,serif;margin:0 0 14px}h3{font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:20px 0 8px}p{margin:8px 0}.muted{color:var(--muted)}.intro{display:flex;align-items:center;gap:16px;margin-bottom:24px}.toolbar{display:flex;gap:9px;flex-wrap:wrap;margin:20px 0 12px}.toolbar input{flex:1;min-width:180px}input,select,textarea{border:1px solid #bdc6bc;border-radius:4px;padding:9px;background:white;max-width:100%;color:var(--ink)}textarea{min-height:90px;resize:vertical;width:100%}label{font-size:13px;color:var(--muted);display:block;margin:10px 0 4px}.workspace{display:grid;grid-template-columns:minmax(280px,.9fr) minmax(360px,1.25fr);gap:24px;margin-top:18px}.panel{background:white;border:1px solid var(--line);border-radius:7px;padding:22px;min-width:0}.task{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:17px 18px;background:transparent}.task:last-child{border-bottom:0}.task[aria-current=true]{background:var(--soft);box-shadow:inset 3px 0 var(--accent)}.task strong{display:block;font-weight:600;font-size:16px}.task .meta{display:flex;gap:10px;color:var(--muted);font-size:12px;margin:4px 0}.list{padding:0;overflow:hidden;align-self:start}.pill{display:inline-block;background:var(--soft);border-radius:4px;padding:2px 7px;font-size:12px}.actions{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}.empty{padding:38px 24px;text-align:center;color:var(--muted)}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow:auto;font:12px/1.65 ui-monospace,monospace;background:#f4f5f1;padding:14px;border:1px solid var(--line);border-radius:5px}#notice{max-width:1380px;margin:14px auto 0;padding:12px 20px;white-space:pre-wrap;border-left:3px solid var(--accent);background:#fff5e9}#notice:empty{display:none}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}.card{background:white;border:1px solid var(--line);border-radius:7px;padding:22px}.card header{padding:0;background:none;color:inherit;display:block}.card .path{word-break:break-all}.good{color:var(--green)}.bad{color:#a3362e}.line{border-top:1px solid var(--line);margin:18px 0}dialog{width:min(620px,95vw);max-height:90vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:26px;background:var(--paper);color:var(--ink)}dialog::backdrop{background:#12201988}form .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}form input,form select{width:100%}.docnav button{display:block;width:100%;text-align:left;margin:5px 0;font-size:12px;overflow-wrap:anywhere}footer{padding:25px 4vw;font-size:12px;color:var(--muted)}a{color:inherit}.error{color:#a3362e}small{font-size:12px}details{margin-top:12px}summary{cursor:pointer}button.link{border:0;padding:2px 4px;text-decoration:underline;background:none}#detail{position:sticky;top:18px;align-self:start}.acceptance{border-left:3px solid var(--green);padding:5px 14px;margin:15px 0;background:#f3f7f0}#mode{border:1px solid #5d6f60;padding:3px 8px;border-radius:4px;font-size:12px}@media(max-width:760px){main{padding:22px 16px}.workspace{grid-template-columns:minmax(0,1fr)}#detail{position:static}.intro{align-items:flex-start}.toolbar>*{max-width:100%}header{padding:16px}.brand{font-size:24px}nav.tabs{gap:22px;padding:0 16px}.panel{padding:18px}h1{font-size:27px}.grid{grid-template-columns:minmax(0,1fr)}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style></head><body>
+<header><div class="brand">cairn / <span id="repo">workspace</span></div><div class="grow"><p>Keep the next session moving.</p></div><span id="mode"></span><span id="connection" role="status">Connecting…</span></header>
+<nav class="tabs" aria-label="Workspace"><button data-view="tasks" aria-current="true">Tasks</button><button data-view="agents">Agents</button><button data-view="review">Review <span id="reviewCount"></span></button><button data-view="project">Project</button></nav>
+<div id="notice" role="status" aria-live="polite"></div><main>
+<section id="tasks" class="view"><div class="intro"><div class="grow"><h1>Choose the next useful task.</h1><p class="muted">Dependencies explain what is ready. Acceptance explains what done means.</p></div><button id="newTask" class="primary">New task</button></div>
+<div class="toolbar"><input id="query" aria-label="Search tasks" placeholder="Search ID, title, or notes…"><select id="status" aria-label="Status filter"><option value="">All states</option><option value="ready">Ready</option><option value="in_progress">In progress</option><option value="blocked">Waiting on dependencies</option><option value="done">Done</option></select><select id="priority" aria-label="Priority filter"><option value="">Any priority</option><option value="0">P0 · urgent</option><option value="1">P1 · high</option><option value="2">P2 · normal</option><option value="3">P3 · low</option><option value="4">P4 · later</option></select><input id="assignee" aria-label="Assignee filter" placeholder="Assignee" style="flex:0 1 140px"><input id="feature" aria-label="Feature filter" placeholder="Feature" style="flex:0 1 150px"><button id="clear">Clear filters</button></div>
+<div id="counts" class="muted" aria-live="polite"></div><div class="workspace"><div id="taskList" class="panel list"></div><article id="detail" class="panel"><p class="muted">Select a task to inspect its acceptance, dependencies and context.</p></article></div></section>
+<section id="agents" class="view" hidden><div class="intro"><div><h1>Independent work. Separate workspaces.</h1><p class="muted">Preview task scopes before assigning. Manual workers use your existing terminal agent.</p></div></div><div class="panel"><form id="assignForm"><label for="assignIds">Task IDs, separated by commas</label><input id="assignIds" placeholder="CN-001, CN-003" required><label for="provider">Worker</label><select id="provider"><option value="manual">Manual · use any terminal agent</option><option value="codex">Codex CLI · configured account required</option><option value="claude">Claude Code · configured account required</option></select><p id="parallelMode" class="muted"></p><p class="muted">Worktrees separate code, not OS permissions. Provider usage may incur charges; no cost cap is enforced.</p><div class="actions"><button type="button" id="previewBatch">Preview scheduling</button><button class="primary" id="assignBatch">Assign selected tasks</button></div><pre id="schedulePreview" hidden></pre></form></div><h3>Attempts and queue</h3><div id="runList" class="grid"></div></section>
+<section id="review" class="view" hidden><h1>Review the work, then integrate.</h1><p class="muted">A finished worker is not a verified result. Check the combined candidate before approving a local integration.</p><div id="reviewList" class="grid" style="margin-top:22px"></div><article id="reviewDetail" class="panel" hidden style="margin-top:22px"></article></section>
+<section id="project" class="view" hidden><h1>Project memory, in plain files.</h1><p class="muted" id="mapHealth"></p><div class="workspace"><div class="panel"><h2>Project documents</h2><nav id="documents" class="docnav" aria-label="Project documents"></nav><div class="line"></div><h3>Review project health</h3><div class="actions"><button id="mapProposal">Preview map suggestions</button><button id="repairProposal">Preview ledger repairs</button></div><pre id="maintenancePlan" hidden></pre><label for="mapSelection">Map proposal indices to apply (for example 0,1)</label><input id="mapSelection" placeholder="Choose explicitly"><button id="applyMaintenance" disabled>Apply reviewed proposal</button><p class="muted">Map edits do not verify claims. Repairs preserve original bytes and refuse ambiguous changes.</p><h3>Use with your agent</h3><p>Copy task context or a handoff from Tasks. It works with terminal agents without modifying your instruction files.</p><pre>cairn ready
+cairn context CN-001 --format markdown
+cairn handoff CN-001
+cairn work start CN-001 --parallel</pre></div><div class="panel"><pre id="documentText" tabindex="0">Select a source document. A map is a navigation aid; verify its claims before editing code.</pre></div></div></section>
+</main><footer>Markdown is the source of truth. No hosted account required. <a href="/legacy">Open the original board</a> · <button id="refresh" class="link">Refresh</button></footer>
+<dialog id="taskDialog"><form id="taskForm"><h2 id="formTitle">Create a useful task</h2><p class="muted">Small scope and testable acceptance make good handoffs.</p><label for="title">Title</label><input id="title" maxlength="80" required><label for="acceptance">What must be true when this is done?</label><textarea id="acceptance" required></textarea><div class="row"><div><label for="formPriority">Priority</label><select id="formPriority"><option value="0">P0 · urgent</option><option value="1">P1 · high</option><option value="2" selected>P2 · normal</option><option value="3">P3 · low</option><option value="4">P4 · later</option></select></div><div><label for="formType">Type</label><select id="formType"><option>task</option><option>feature</option><option>bug</option><option>chore</option><option>epic</option></select></div></div><label for="files">Affected paths, separated by commas</label><input id="files" placeholder="src/parser.py, tests/test_parser.py"><label for="formAssignee">Assignee (optional)</label><input id="formAssignee"><label for="formFeature">Feature (optional)</label><input id="formFeature"><label for="blockedBy">Blocked by (new tasks only)</label><input id="blockedBy" placeholder="CN-001"><p id="formError" class="error" role="alert"></p><div class="actions"><button class="primary">Save task</button><button type="button" id="cancelTask">Cancel</button></div></form></dialog>
+<dialog id="textDialog"><h2 id="textTitle">Task context</h2><pre id="textContent" tabindex="0"></pre><button id="closeText">Close</button><p class="muted">Copy this text into your agent. Nothing is uploaded automatically.</p></dialog>
+<script>
+'use strict';
+const token='__CAIRN_TOKEN__';
+const $=id=>document.getElementById(id);
+const state={issues:[],runs:[],view:'tasks',selected:null,editable:false,online:false,review:null,editing:null,providers:{},parallel:false};
+let refreshing=false;
+function text(tag,value,cls){const e=document.createElement(tag);e.textContent=value==null?'':String(value);if(cls)e.className=cls;return e}
+function say(message){$('notice').textContent=message||''}
+function button(label,action,disabled=false){const b=text('button',label);b.type='button';b.disabled=disabled;b.onclick=()=>Promise.resolve().then(action).catch(e=>say(e.message));return b}
+async function api(path,body){const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Cairn-Token':token},body:JSON.stringify(body)};const r=await fetch(path,options);const result=await r.json();if(!r.ok)throw Error(result.error||'Request failed');return result}
+let maintenance=null;
+function saveUrl(push=false){const p=new URLSearchParams();p.set('view',state.view);if(state.selected)p.set('task',state.selected);for(const k of ['query','status','priority','assignee','feature'])if($(k).value)p.set(k,$(k).value);history[push?'pushState':'replaceState'](null,'','?'+p.toString())}
+function readUrl(){const p=new URLSearchParams(location.search);state.view=['tasks','agents','review','project'].includes(p.get('view'))?p.get('view'):'tasks';state.selected=p.get('task');for(const k of ['query','status','priority','assignee','feature'])$(k).value=p.get(k)||''}
+function changeView(view,push=false){state.view=view;for(const e of document.querySelectorAll('.view'))e.hidden=e.id!==view;for(const e of document.querySelectorAll('[data-view]'))e.setAttribute('aria-current',String(e.dataset.view===view));saveUrl(push);render()}
+function active(issue){return state.runs.find(r=>r.issue===issue.id&&!['integrated','rejected','cancelled','cleaned'].includes(r.state))}
+function filtered(){const q=$('query').value.toLowerCase();return state.issues.filter(i=>{let s=$('status').value;return(!q||[i.id,i.title,i.body].join(' ').toLowerCase().includes(q))&&(!$('priority').value||i.priority===Number($('priority').value))&&(!$('assignee').value||(i.assignee||'').toLowerCase().includes($('assignee').value.toLowerCase()))&&(!$('feature').value||(i.feature||'').toLowerCase().includes($('feature').value.toLowerCase()))&&(!s||(s==='ready'&&i.status==='open'&&!i.blocked&&!active(i))||(s==='blocked'&&i.blocked)||(s==='done'&&['closed','dropped'].includes(i.status))||i.status===s)}).sort((a,b)=>a.priority-b.priority||a.id.localeCompare(b.id))}
+function renderTasks(){const list=filtered();$('counts').textContent=`${list.length} of ${state.issues.length} tasks${list.length>200?' · showing first 200; narrow your search':''} · ${state.issues.filter(i=>i.status==='open'&&!i.blocked&&!active(i)).length} ready`;const container=$('taskList');container.replaceChildren();if(!list.length)container.append(text('div',state.issues.length?'No matching tasks. Clear a filter to see more.':'No tasks yet. Create one with a testable outcome, or try cairn demo in a new directory.','empty'));for(const issue of list.slice(0,200)){const b=button('',()=>{state.selected=issue.id;saveUrl(true);renderTasks()});b.className='task';b.setAttribute('aria-current',String(issue.id===state.selected));b.append(text('span',`${issue.id} · P${issue.priority} · ${issue.type}`,'mono'),text('strong',issue.title),text('span',active(issue)?active(issue).state:issue.blocked?'Waiting on dependencies':issue.status,'pill'));b.append(text('div',issue.assignee||'Unassigned','meta'));container.append(b)}
+const detail=$('detail');detail.replaceChildren();const issue=state.issues.find(i=>i.id===state.selected);if(!issue){detail.append(text('p','Select a task to inspect its acceptance, blockers and context.','muted'));return}if(!list.some(i=>i.id===issue.id))detail.append(text('p','This task is outside your current filters. Its record is still available.','accent'));detail.append(text('div',`${issue.id} · ${issue.path}`,'mono'),text('h2',issue.title),text('div',issue.acceptance||'No acceptance recorded.','acceptance'));const actions=text('div','','actions');actions.append(button('Edit task',()=>openTask(issue),!state.editable));for(const [label,status] of [['Start','in_progress'],['Close','closed'],['Drop','dropped'],['Reopen','open']])actions.append(button(label,async()=>{await api('/api/issues/'+issue.id,{field:'status',value:status});say('Task updated. Manual completion does not imply checks were run.');await refresh()},!state.editable||!!active(issue)));actions.append(button('Assign agent',()=>{$('assignIds').value=issue.id;changeView('agents')},!state.editable||issue.status!=='open'||issue.blocked||!!active(issue)||!(issue.files||[]).length));detail.append(actions);if(!(issue.files||[]).length)detail.append(text('p','Add affected paths in Edit task before assigning an isolated worker. Context export works without a scope.','muted'));if(!state.editable)detail.append(text('p','Editing is disabled in read-only mode or while disconnected.','muted'));detail.append(text('h3','Dependencies'));for(const id of issue.blocked_by||[])detail.append(button(id,()=>{state.selected=id;saveUrl(true);renderTasks()}));if(!(issue.blocked_by||[]).length)detail.append(text('p','No prerequisites.','muted'));detail.append(text('h3','Working context'));const exports=text('div','','actions');for(const kind of ['context','handoff'])exports.append(button('Open '+kind,async()=>{const result=await api('/api/context?id='+encodeURIComponent(issue.id)+'&kind='+kind);$('textTitle').textContent=issue.id+' · '+kind;$('textContent').textContent=result.text;$('textDialog').showModal()}));detail.append(exports,text('pre',issue.body||'No additional notes.'));const note=document.createElement('textarea');note.setAttribute('aria-label','Add a durable note');note.placeholder='Record a finding the next session should know…';detail.append(note,button('Add note',async()=>{await api('/api/task/edit',{id:issue.id,revision:issue.revision,note:note.value});await refresh()},!state.editable));}
+function runAction(r,label,action){return button(label,async()=>{await api('/api/work/action',{action,id:r.id});await refresh()},!state.editable)}
+function renderRuns(){for(const id of ['runList','reviewList'])$(id).replaceChildren();const reviews=state.runs.filter(r=>['awaiting_review','prepared','reconciliation'].includes(r.state));$('reviewCount').textContent=reviews.length?'('+reviews.length+')':'';for(const run of state.runs){const card=text('article','','card');card.append(text('div',run.issue+' · '+run.provider,'mono'),text('h2',run.state.replaceAll('_',' ')),text('p',run.message,'muted'),text('p',run.workspace||'No workspace created yet.','mono path'));const a=text('div','','actions');if(['working','failed','interrupted'].includes(run.state))a.append(runAction(run,'Submit work','submit'));if(['queued','working','running'].includes(run.state))a.append(runAction(run,run.provider==='manual'?'Mark manual work interrupted':'Stop and preserve','stop'));if(!['running','stopping','integrated','cleaned','rejected','reconciliation'].includes(run.state))a.append(runAction(run,'Reject and preserve','reject'));if(['integrated','rejected','cancelled'].includes(run.state))a.append(runAction(run,'Remove clean workspace','cleanup'));if(['awaiting_review','prepared','reconciliation'].includes(run.state))a.append(button('Review changes',()=>{state.review=run.id;changeView('review');renderReview()}));card.append(a);if(run.events&&run.events.length){const details=document.createElement('details');details.append(text('summary','Recent state changes'),text('pre',run.events.map(e=>e.id+' · '+e.state+' · '+e.message).join('\n')+(run.events_truncated?'\nOlder events were truncated.':'')));card.append(details)}$('runList').append(card);if(reviews.some(r=>r.id===run.id))$('reviewList').append(button(run.issue+' · '+run.state,()=>{state.review=run.id;renderReview()}))}if(!state.runs.length)$('runList').append(text('p','No attempts. Select a ready task, preview its scope and assign a manual worker to use your existing agent.','empty'));if(!reviews.length)$('reviewList').append(text('p','No submissions awaiting review. Finished workers will appear here; they do not close tasks automatically.','empty'));$('parallelMode').textContent=state.parallel?'Parallel mode: at most two independent workers. Overlapping scopes wait.':'Single-worker fallback. Restart with cairn serve --parallel to opt in to two isolated workers.';for(const option of $('provider').options)if(option.value!=='manual')option.disabled=!state.providers[option.value]}
+async function renderReview(){const run=state.runs.find(r=>r.id===state.review);const d=$('reviewDetail');d.hidden=!run;if(!run)return;d.replaceChildren(text('h2',run.issue+' · submitted changes'),text('p',run.message),text('div','Target: '+run.target+' · Submitted: '+(run.submitted||'none'),'mono'));const diff=await api('/api/work/diff?id='+encodeURIComponent(run.id));d.append(text('pre',diff.diff));if(run.check_output!==undefined)d.append(text('h3','Coordinator check evidence'),text('p',(run.check_command||[]).join(' ')+' · exit '+run.check_exit),text('pre',run.check_output||'(no output)'));const label=text('label','Check command for the combined candidate');const input=document.createElement('input');input.value=(run.check_command||['python3','-m','unittest','discover']).join(' ');input.style.width='100%';input.setAttribute('aria-label','Integration check command');d.append(label,input);const actions=text('div','','actions');actions.append(button('Prepare and run check',async()=>{say('Preparing an isolated candidate and running your explicit check command…');await api('/api/work/action',{action:'check',id:run.id,command:input.value});await refresh();await renderReview()},!state.editable));if(run.state==='prepared')actions.append(button('Approve local integration',async()=>{await api('/api/work/action',{action:'integrate',id:run.id,sha:run.candidate_sha});state.review=null;say('Accepted code integrated locally. Verification recorded; nothing pushed.');d.hidden=true;await refresh()},!state.editable));if(run.state==='reconciliation')actions.append(runAction(run,'Reconcile accepted commit','finalize'));const feedback=document.createElement('textarea');feedback.setAttribute('aria-label','Review feedback');feedback.placeholder='Describe what should change; previous work stays preserved.';d.append(feedback);actions.append(button('Request changes / preserve',async()=>{await api('/api/work/action',{action:'reject',id:run.id,feedback:feedback.value});d.hidden=true;state.review=null;await refresh()},!state.editable));d.append(actions,text('p','Approval applies only to the checked commit and unchanged target. Conflicts, failed checks and dirty user code stop integration.','muted'));}
+function render(){if(state.view==='tasks'&&!(document.activeElement&&document.activeElement.tagName==='TEXTAREA'&&$('detail').contains(document.activeElement)))renderTasks();renderRuns();$('newTask').disabled=!state.editable;$('assignBatch').disabled=!state.editable}
+async function refresh(force=false){if(refreshing)return;refreshing=true;try{const [ledger,work]=await Promise.all([api('/api/issues'),api('/api/work')]);const wasOnline=state.online;const snapshot=JSON.stringify([ledger,work]);const changed=snapshot!==state.lastSnapshot;state.lastSnapshot=snapshot;state.issues=ledger.issues;state.runs=work.runs;state.parallel=work.parallel;state.providers=work.providers;state.editable=!!ledger.capabilities.ledger_write;state.online=true;$('repo').textContent=ledger.repo;$('mode').textContent=ledger.allow==='ask'?'Read-only':'Local workspace';$('connection').textContent='Connected · '+new Date().toLocaleTimeString();$('mapHealth').textContent=ledger.map.note;if(changed||force||!wasOnline)render()}catch(e){state.online=false;state.editable=false;$('connection').textContent='Disconnected · showing last successful snapshot';say(e.message+' · Changes are disabled until refreshed.');render()}finally{refreshing=false}}
+function openTask(issue){state.editing=issue||null;$('formTitle').textContent=issue?'Edit '+issue.id:'Create a useful task';$('title').value=issue?.title||'';$('acceptance').value=issue?.acceptance||'';$('formPriority').value=issue?.priority??2;$('formType').value=issue?.type||'task';$('files').value=(issue?.files||[]).join(', ');$('formFeature').value=issue?.feature||'';$('formAssignee').value=issue?.assignee||'';$('blockedBy').value=(issue?.blocked_by||[]).join(', ');$('blockedBy').disabled=!!issue;$('formError').textContent='';$('taskDialog').showModal();$('title').focus()}
+$('taskForm').onsubmit=async e=>{e.preventDefault();const data={title:$('title').value,acceptance:$('acceptance').value,priority:Number($('formPriority').value),type:$('formType').value,feature:$('formFeature').value,assignee:$('formAssignee').value};try{if(state.editing){Object.assign(data,{id:state.editing.id,revision:state.editing.revision,files:$('files').value.split(',').map(x=>x.trim()).filter(Boolean)});await api('/api/task/edit',data)}else{data.files=$('files').value;data.blocked_by=$('blockedBy').value;const result=await api('/api/task',data);state.selected=result.id}saveUrl();$('taskDialog').close();await refresh()}catch(error){$('formError').textContent=error.message+' Your draft is preserved.'}};
+$('assignForm').onsubmit=async e=>{e.preventDefault();try{const ids=$('assignIds').value.split(',').map(x=>x.trim()).filter(Boolean);await api('/api/work/action',{action:'assign_batch',ids,provider:$('provider').value});say('Selected tasks assigned. Queued work starts only from this explicit batch.');await refresh()}catch(error){say(error.message);await refresh()}};
+$('previewBatch').onclick=async()=>{try{const result=await api('/api/work/preview',{ids:$('assignIds').value.split(',').map(x=>x.trim()).filter(Boolean)});$('schedulePreview').hidden=false;$('schedulePreview').textContent=result.map(r=>r.issue+': '+(r.reason||'Can start in an isolated workspace')).join('\n')}catch(e){say(e.message)}};
+for(const k of ['query','status','priority','assignee','feature'])$(k).addEventListener(k==='query'||k==='assignee'||k==='feature'?'input':'change',()=>{saveUrl();renderTasks()});$('clear').onclick=()=>{for(const k of ['query','status','priority','assignee','feature'])$(k).value='';saveUrl();renderTasks()};for(const e of document.querySelectorAll('[data-view]'))e.onclick=()=>{changeView(e.dataset.view,true)};window.addEventListener('popstate',()=>{readUrl();changeView(state.view)});$('newTask').onclick=()=>openTask(null);$('cancelTask').onclick=()=>$('taskDialog').close();$('closeText').onclick=()=>$('textDialog').close();$('refresh').onclick=()=>refresh(true);
+async function documents(){try{const data=await api('/api/documents');for(const path of data.documents)$('documents').append(button(path,async()=>{const doc=await api('/api/document?path='+encodeURIComponent(path));$('documentText').textContent=doc.path+'\n\n'+doc.text;$('documentText').focus()}))}catch(e){say(e.message)}}
+async function maintenancePreview(kind){try{const plan=await api('/api/maintenance?kind='+kind);maintenance={kind,plan};$('maintenancePlan').hidden=false;$('maintenancePlan').textContent=JSON.stringify(plan,null,2);$('applyMaintenance').disabled=!state.editable;$('applyMaintenance').textContent=kind==='map'?'Apply selected map edits':'Apply reviewed line-ending repairs'}catch(e){say(e.message)}}
+$('mapProposal').onclick=()=>maintenancePreview('map');$('repairProposal').onclick=()=>maintenancePreview('repair');$('applyMaintenance').onclick=async()=>{if(!maintenance)return;try{const result=await api('/api/maintenance',{...maintenance,select:$('mapSelection').value});say(result.message);maintenance=null;$('applyMaintenance').disabled=true;await refresh()}catch(e){say(e.message)}};
+readUrl();changeView(state.view);refresh();documents();setInterval(refresh,3000);
+</script></body></html>
+"""
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="cairn", description="Issues, a repo map, and decisions as plain markdown.")
-    parser.add_argument('--version', action='version', version='cairn 0.2.0-dev')
+    parser.add_argument('--version', action='version', version='cairn 0.3.0-dev')
     subs = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     def sub(name, text, handler):
@@ -3625,6 +4666,22 @@ def build_parser():
         item.set_defaults(handler=handler)
         return item
 
+    handoff = sub('handoff', 'Export a bounded next-session handoff without running a model.', cmd_handoff)
+    handoff.add_argument('id', nargs='?')
+    handoff.add_argument('--format', choices=('markdown','json'), default='markdown')
+    handoff.add_argument('--max-bytes', type=int, choices=range(2048,1048577), default=16384, metavar='2048..1048576')
+    repair = sub('repair', 'Preview conservative repairs; apply only explicit reviewed plans.', cmd_repair)
+    repair_mode = repair.add_mutually_exclusive_group()
+    repair_mode.add_argument('--apply')
+    repair_mode.add_argument('--resume')
+    demo = sub('demo', 'Create a disposable example in a new directory.', cmd_demo)
+    demo.add_argument('path')
+    work = sub('work', 'Prepare, inspect and review isolated manual workers.', cmd_work)
+    work.add_argument('action', choices=('list','start','submit','prepare','diff','check','integrate','finalize','stop','reject','cleanup'))
+    work.add_argument('id', nargs='?')
+    work.add_argument('--parallel', action='store_true', help='opt in to two isolated manual workers')
+    work.add_argument('--check', help='explicit command, parsed as argv without a shell')
+    work.add_argument('--sha', help='exact checked candidate SHA to approve')
     doctor = sub('doctor', 'Diagnose required and optional setup without changing files.', cmd_doctor)
     doctor.add_argument('--json', action='store_true')
     search = sub('search', 'Search supported ledger Markdown with literal matching.', cmd_search)
@@ -3640,6 +4697,7 @@ def build_parser():
     sub("init", "Create .cairn with MAP.md and DECISIONS.md in this directory.", cmd_init)
 
     server = sub("serve", "Open the ledger in a browser and run work from it.", cmd_serve)
+    server.add_argument('--parallel', action='store_true', help='opt in to at most two isolated workers')
     server.add_argument("--port", type=int, default=7878)
     server.add_argument("--host", default="127.0.0.1",
                         help="loopback by default; this serves your repo and runs an agent")
@@ -3696,6 +4754,9 @@ def build_parser():
 
     repo_map = sub("map", "Print MAP.md, or re-stamp its freshness fields.", cmd_map)
     map_mode = repo_map.add_mutually_exclusive_group()
+    map_mode.add_argument('--suggest',action='store_true',help='preview evidence-based map annotations')
+    map_mode.add_argument('--apply',help='apply a reviewed proposal JSON file')
+    repo_map.add_argument('--select',help='explicit proposal indices, e.g. 0,1')
     map_mode.add_argument("--changes", action="store_true", help="show verification hints without stamping")
     map_mode.add_argument("--stamp", action="store_true",
                           help="rewrite verified_at_sha and verified_at, body untouched")
@@ -3708,6 +4769,11 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     try:
+        worker = managed_worker()
+        if worker:
+            readable = ('ls','show','context','handoff','search','ready','blocked','tree','cycle','check','doctor')
+            if args.command not in readable and args.command != 'note':
+                raise CairnError('managed worker CLI is read/context/note only; submit through the owning coordinator')
         return args.handler(args)
     except CairnError as error:
         print("cairn: %s" % error, file=sys.stderr)

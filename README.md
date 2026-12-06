@@ -18,20 +18,36 @@ next person no effort to read.
 That is what this does. Every agent that touches a repo leaves stones. The next one does not start
 from nothing.
 
-## Why it exists
+## Why use it?
 
-Agents wake up with no memory of a repo. They re-read the same directories, re-derive the same
-architecture, and re-learn the same footguns every session, and none of it accumulates.
+A fresh coding session often lacks the reasons, constraints and verification behind earlier
+changes. Cairn keeps that handoff beside the code so the next person or agent can inspect it.
 
-The trackers that address this have two habits worth avoiding. [beads][beads] keeps issues in an
-embedded Dolt database and disclaims its own JSONL export as "not the source of truth or a backup",
-with a schema version guard that stops an older binary from opening a migrated database. Your
-project history becomes only as durable as the version of the tool that wrote it. Separately, beads
-and [Backlog.md][backlog] both write a managed instruction block into your `CLAUDE.md`, which then
-argues with the instructions you wrote yourself.
+- **Pick the right task:** `ready` derives available work from actual dependencies.
+- **Carry useful context:** `context` and `handoff` export bounded source-backed memory for your
+  existing agent, including unfinished work and missing evidence.
+- **Keep parallel changes separate:** managed workers use separate Git worktrees and one canonical
+  ledger. The coordinator queues overlapping scopes and reviews results before local integration.
+- **Review the result:** inspect the exact diff, run an explicit combined check and approve the
+  checked commit. A worker exit code zero never closes its task automatically.
 
-Cairn does neither. There is no database, and nothing here ever writes to `CLAUDE.md` or
-`AGENTS.md`.
+This is useful for work spanning sessions, agent tools or reviewers. A small one-off script may
+need only a TODO. Cairn does not automatically synchronize GitHub Issues or replace code review.
+The local CLI/dashboard need no model account; provider launches use your separately configured
+account and may incur charges.
+
+![Cairn task workspace using disposable demo records](assets/workspace.png)
+
+### Fit it into your existing workflow
+
+| Your workflow | Use Cairn for |
+| --- | --- |
+| Codex CLI or Claude Code | Explicit optional skill installation, task context and managed isolated workers |
+| Cursor / VS Code / Copilot Chat | Open the selected worker directory and give your existing agent the task/context; no native editor plugin is claimed |
+| GitHub coding-agent / PR review | Include committed Markdown or a handoff in your normal issue/PR workflow; local coordinator state is not a remote orchestration service |
+| Human-led coding | Task dependencies, notes, context export and review without launching any model |
+
+See [integration details and verified boundaries](docs/AGENT-INTEGRATION.md).
 
 ## What it stores
 
@@ -70,6 +86,52 @@ field at all, because an agent reads it and stops.
 `MAP.md` is the file that pays for itself. It carries `verified_at_sha`, so staleness is visible
 rather than invisible. An agent orients from the map, verifies a specific claim before relying on
 it, and re-stamps what it refreshed. **A stale map is worse than no map, because agents trust it.**
+
+## Set up with your coding agent
+
+Open your agent in the project you want Cairn to track, then paste this prompt. It asks the agent
+to explain, install and verify Cairn using current capabilities. No paid agent run is needed for
+setup. You can also use the manual installation steps below.
+
+```text
+Help me understand and set up Cairn for this project:
+https://github.com/christianfurr/cairn
+
+First inspect this project's existing instructions and the Cairn README, storage
+specification and installer. Explain briefly what Cairn stores, how its CLI and
+local dashboard work, and whether it fits this project. Distinguish verified
+current features from planned features; verify the installed version supports
+isolated workers before promising a parallel workflow.
+
+Use the current project as the target. If I am in Cairn's own source checkout or
+the target is ambiguous, ask which project to configure before changing files.
+Check Python, Git, OS/filesystem support and any existing Cairn installation.
+Reuse an appropriate source checkout or clone the repo into a separate tools
+directory. Install with the documented user-prefix installer without sudo.
+Preserve conflicting executables and skills; ask before replacing anything.
+Make the command available in this session and show how I can persist PATH myself.
+
+Initialize .cairn only as needed and preserve existing records. Inspect the actual
+project to prepare or propose a concise, useful map with real paths and commands.
+Explain any uncertain claims. Never mark a template or unverified map as verified.
+Do not invent tasks, decisions, test results or a project architecture.
+
+Run doctor, check and ready as appropriate. Investigate setup problems and report
+required versus optional missing capabilities. Claude is optional for the CLI and
+ledger dashboard. Explain optional skill installation for my particular agent;
+never edit CLAUDE.md, AGENTS.md or other always-loaded instruction files.
+
+Show me how to create a task with acceptance criteria, link a dependency, record a
+note, inspect context and finish verified work. If a demonstration is useful, use
+a disposable example rather than fake tasks in my real project. Explain how to
+start and stop the local dashboard, and verify its page/API if you start it.
+Do not start paid model runs, change remote repository settings or push code as a
+setup check. Do not ask for secret values in chat.
+
+Finish with what you installed or changed, what actually passed, anything still
+blocked, and the exact commands for my next session. Ask only for missing
+information that prevents useful progress; continue independent setup work.
+```
 
 ## Install
 
@@ -125,7 +187,15 @@ cairn doctor [--json]           required and optional setup diagnostics
 cairn context [ID]             bounded task context with source paths
 cairn search "query" [--json]   literal search through ledger documents
 cairn map --changes             verification hints without re-stamping
-cairn serve                    open the ledger in a browser and run work from it
+cairn demo /tmp/cairn-demo      create a new disposable example, never reset existing files
+cairn handoff [ID]             unfinished work and next-session context
+cairn work list                inspect managed worker attempts as JSON
+cairn work start ID --parallel  create an isolated manual worker (two-worker opt-in)
+cairn work submit RUN          submit scoped code from a finished manual worker
+cairn work check RUN --check 'python3 -m unittest discover'
+cairn work integrate RUN --sha CHECKED_SHA
+cairn repair                   preview conservative repairs without changing files
+cairn serve --parallel         task dashboard with up to two isolated workers
 ```
 
 Python 3.12+, standard library only. One file, no dependencies, no database, no daemon, no cache.
@@ -133,32 +203,49 @@ Python 3.12+, standard library only. One file, no dependencies, no database, no 
 Planning is not a command. It is an agent workflow, described in `skills/cairn/references/planner.md`,
 whose output is written with `cairn new` and `cairn dep`.
 
+The [next-release specification](docs/NEXT-RELEASE.md) tracks implemented scope and remaining
+validation. Worktrees separate working copies, not OS privileges. Runtime metadata lives under
+the Git common directory; durable task facts stay in canonical Markdown.
+
 ## The dashboard
 
 ```bash
-cairn serve --open
+cairn serve --parallel --open
 ```
 
-One page on localhost, served by the same file. The board reads `.cairn/` directly, so nothing is
-duplicated and nothing can drift. Clicking a status writes through the same path the CLI uses, and
-the resulting file is byte for byte what `cairn close` would have written.
+**Tasks:** create, search, filter, inspect blockers, edit with revision checks, add notes and
+export context/handoffs. **Agents:** preview scope conflicts, assign a manual worker or explicitly
+launch an available Codex/Claude executable, inspect attempts and preserve interrupted work.
+**Review:** inspect submitted code, prepare a combined candidate, run your explicit check command
+and approve that exact local commit. **Project:** read source documents and inspect map/repair
+proposals. No paid agent is needed to use Tasks, Project or a manual worktree.
 
-The prompt box hands work to the `claude` binary you already have, streams its tool calls as they
-happen, and updates the board as issues move. It binds to loopback by default. Stop the foreground
-server with Ctrl-C; closing a browser tab does not stop it. There is one active runner per repo,
-across chats and server instances, so competing agents cannot be launched from the board. This does
-not isolate external editors, independent branches or agents started by other tools.
+A manual worker gives you a directory to open in your existing editor/agent. Stop that external
+tool yourself before submitting or reassigning its work. Cairn only terminates provider processes
+it launched and still owns. After a coordinator restart, unknown process ownership requires
+inspection rather than signalling a guessed PID.
 
-`--allow` decides what a run may do without you.
+Parallelism is opt-in: without `--parallel`, the coordinator permits one isolated worker. With
+it, at most two independent scopes can work at once. Declare affected files/directories before
+assignment; there is no assumption that an unknown scope is safe. Queued tasks from an explicitly
+assigned batch may start when a slot/dependency becomes available. Paid queued work never resumes
+automatically after a restart.
 
-| Mode | What a run can do |
-|---|---|
-| `ask` | Read-only ledger controls; agent requests needing headless approval are denied by its permission system. This is not a sandbox. |
-| `edits` (default) | Ledger edits and agent file writes, plus the Cairn CLI and read-only Git commands. Other shell commands need approval. |
-| `all` | Ledger edits and broad agent permissions. Select deliberately. |
+The original chat board remains at `/legacy`. `--allow ask` makes the task ledger read-only;
+`edits` enables supported writes; `all` also retains the original board's broad legacy agent mode.
+Managed provider workers keep their fixed workspace-editing policy and never silently escalate
+permissions. Worktree isolation is not a security sandbox, and provider permission behavior
+still requires a real-provider smoke test.
 
-Agent runs may incur charges through your configured provider; costs vary. The page shows the cost reported by the agent when it finishes. With `claude` absent the board
-still reads and writes, and the prompt box says why it is disabled.
+Server mutations retain local Host/Origin/session-token checks; worker notes use scoped
+attempt credentials. Canonical task ownership, acceptance and scope are rechecked before code
+submission and promotion. Outside editors and independent clones are not magically coordinated.
+No model transcript or arbitrary environment values are copied into Git records.
+
+Stop the foreground server with Ctrl-C; closing a browser tab does not stop it. Failed, interrupted
+or rejected work stays recoverable. Cleanup refuses dirty/ignored files and retains the branch.
+No user code is automatically stashed, reset, pushed or deployed. Costs for model runs depend on
+your configured provider; Cairn does not enforce a spending cap.
 
 ## Cairn tracks itself
 

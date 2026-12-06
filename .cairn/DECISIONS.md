@@ -50,3 +50,8 @@ re-litigate the choice. Git already holds the changelog.
   runner locks are separate so one active dashboard agent can invoke the CLI. Neither is
   durable project state or isolation from external editors. Full concurrent code isolation
   stays deferred until canonical-ledger reconciliation is designed.
+
+- 2026-12-05 Managed workers share canonical Markdown through a Git-common-directory coordinator,
+  while code is isolated in per-attempt worktrees. Integration is serialized and approved against
+  an exact checked candidate. Manual mode supports existing terminal tools without model accounts;
+  fixed provider adapters are optional and do not claim an OS sandbox or enforced spending cap.

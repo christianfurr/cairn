@@ -18,8 +18,10 @@ Playwright 1.62.1 installed externally and its Chromium available:
 
 ```bash
 node tests/dashboard-smoke.cjs
+node tests/dashboard-workspace.cjs
 # For a compatible installed Chromium:
 CHROMIUM_PATH=/usr/bin/chromium node tests/dashboard-smoke.cjs
+node tests/dashboard-workspace.cjs
 ```
 
 The browser check uses a temporary repository, fake task data, and no model calls. It checks
@@ -53,4 +55,4 @@ locks. Independent clones, branches, raw external editors and unrelated agent la
 Real Claude authentication/permissions/cost behavior and second-agent integration require an
 explicitly configured, authorized manual smoke test. Record them as unrun if unavailable. This
 environment's fake-runner tests do not prove provider integration. A real user pilot remains a
-separate gate for claims of usefulness. Keep CN-039/CN-040/CN-041 open for outstanding evidence.
+separate gate for claims of usefulness. Keep real-provider and consenting-user gates open for outstanding evidence; do not infer live provider results from fake adapters.

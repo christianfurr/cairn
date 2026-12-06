@@ -211,10 +211,20 @@ transient coordination under the user's temporary directory, not committed ledge
 The current backend requires flock on a local Unix filesystem. Process termination releases the
 OS lock; lock paths must not be unlinked while another writer might hold their inode.
 
-Dashboard runners use a separate repository lock and only one may be active, including across
-server instances. This permits the running agent to invoke short-lived CLI mutations without
-deadlocking itself. It does not isolate arbitrary code changes, external editors or independent
-clones/branches. Full concurrent code-editing isolation remains CN-022.
+Legacy chat runners use a separate one-run lock. Managed workers use one coordinator per resolved
+Git common directory, an explicit canonical ledger root and isolated Git worktrees. Parallel mode
+is opt-in and permits at most two independent declared scopes. Queue/claim/run records under the
+Git metadata directory are recovery/provenance data; issue facts and accepted verification remain
+Markdown. Workers cannot silently allocate canonical IDs or close their own tasks.
+
+The coordinator validates ownership, scope and acceptance, prepares a code-only candidate against
+the current target, runs the user's explicit check, and promotes only the approved unchanged SHA.
+It preserves dirty user code and rejected/interrupted work. Successful Git promotion followed by
+a ledger failure has an explicit ancestry-checked finalize path. No automatic push/deploy occurs.
+
+Worktrees do not isolate OS permissions. External editors and independent clones are outside
+coordination. Runtime corruption or uncertain process identity requires inspected recovery, not
+an automatic reset, guessed PID signal or task reassignment. See docs/AGENT-INTEGRATION.md.
 
 Ids are sequential, derived from the highest existing file rather than from a counter file, so there
 is no state to corrupt. Two agents creating an issue at the same instant on different branches can

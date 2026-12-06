@@ -35,3 +35,15 @@ has been reviewed, not when this protocol exists.
 Advance the stable-release discussion only if setup is usable, handoffs remain correct, stale
 guidance is manageable, and continued use justifies maintenance effort. Rework or drop features
 if those costs exceed the value users observe.
+
+## Parallel dashboard scenario
+
+Use a disposable project with two independent file scopes and one overlapping/dependent task.
+Ask the participant to find ready work, preview scheduling, assign manual workers, preserve an
+interruption, review an exact diff/check result and integrate one candidate. Then hand the
+remaining work to a fresh session. Record correct assignment, interpretation of queue reasons,
+time to a correct review decision, accidental stale approvals, preservation/recovery success,
+manual setup effort and whether the next session can explain what remains. Compare with a
+sequential baseline; the study does not assume parallel work is always faster or cheaper.
+Live provider use requires an explicit account/run choice and actual cost reporting when available.
+No external participants have been recruited as part of implementation.

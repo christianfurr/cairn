@@ -17,11 +17,11 @@ const ALLOW_MODES: { mode: string; can: string }[] = [
   },
   {
     mode: "edits (default)",
-    can: "Write files. Shell commands still need approval, which means they are still denied.",
+    can: "Edit ledger records. Explicitly assigned managed workers use the configured workspace-editing policy; provider prerequisites and costs remain visible.",
   },
   {
     mode: "all",
-    can: "Everything. Every gate is removed, so the run does not stop to check with you.",
+    can: "Enable ledger edits and retain the legacy board’s broad mode. Isolated workers do not silently escalate their permissions.",
   },
 ];
 
@@ -47,7 +47,7 @@ export function TheDashboard() {
 
       <div className="mt-step max-w-[52rem]">
         <CodeBlock label="shell" caption="Opening the dashboard in a browser">
-          {"cairn serve --open\n"}
+          {"cairn serve --parallel --open\n"}
         </CodeBlock>
       </div>
 
@@ -61,11 +61,11 @@ export function TheDashboard() {
       </p>
 
       <p className="mt-8 max-w-[58ch] text-granite-700">
-        A prompt box hands work to the <Cmd>claude</Cmd> binary you already
-        have, streams its tool calls as they happen, and the board updates as
-        issues move. There is one detection path rather than two: the server
-        watches file modification times, so a change from the agent, from the
-        CLI in another terminal, or from your editor all arrive the same way.
+        Tasks, Agents, Review and Project give the work a clear path: choose a
+        ready task, inspect its context, assign an isolated worker, then review
+        the exact code and run a combined check before local integration. Manual
+        workers use your existing terminal agent; Codex and Claude launches are
+        explicit and require your separately configured account.
       </p>
 
       <figure className="mt-step">
@@ -75,17 +75,16 @@ export function TheDashboard() {
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src="/dashboard.png"
-            alt="The cairn dashboard, dark. A ribbon across the top counts one ready issue, none in progress, none blocked and twenty closed. Below it the single ready issue sits in a raised card while the twenty finished ones stay collapsed behind their count. A rail down the right side lists two chats, then a timeline of one agent run: a Read that ran, a cairn close that ran, a git push that failed with the reason it needed approval, a table of the resulting issue record, and an edit still pending."
-            width={1440}
-            height={920}
+            alt="Cairn task workspace with search and filters, a task list, acceptance criteria, dependency navigation and source-backed context. Screenshot uses disposable demo records."
+            width={1280}
+            height={1248}
             className="block h-auto w-full min-w-[52rem] max-w-none"
           />
         </div>
         <figcaption className="mt-4 max-w-[58ch] text-note text-granite-600">
-          Cairn showing its own ledger, with one agent run in the rail. Every
-          tool call carries what happened to it: green ran, red refused with the
-          reason, hollow still pending. The run asked to push and was told no,
-          and the page says so instead of implying the work is done.
+          A disposable example showing the task workspace after a checked local
+          integration. Task records remain Markdown; the dashboard makes scope,
+          acceptance and review decisions visible.
         </figcaption>
       </figure>
 
@@ -94,7 +93,7 @@ export function TheDashboard() {
           What a run may do without you
         </h3>
         <p className="mt-4 max-w-[58ch] text-granite-700">
-          <Cmd>--allow</Cmd> decides that, and it is the only knob.
+          <Cmd>--allow</Cmd> controls ledger editing. Parallel workers are opt-in with <Cmd>--parallel</Cmd>; no agent starts just because the page loads.
         </p>
         <dl className="mt-5 space-y-4">
           {ALLOW_MODES.map((entry) => (
@@ -109,10 +108,9 @@ export function TheDashboard() {
       </div>
 
       <p className="mt-step max-w-[58ch] border-l-2 border-blaze pl-6 text-granite-800 sm:pl-8">
-        A run costs real money. Roughly thirty cents for something trivial, and
-        more than that for work worth handing over, so the page prints the cost
-        when the run finishes rather than leaving you to find it on a bill
-        later.
+        The task dashboard and manual worktrees need no model account. Provider
+        runs may incur charges, and Cairn does not enforce a spending cap. A
+        provider finishing does not mark a task verified or integrate its changes.
       </p>
     </section>
   );

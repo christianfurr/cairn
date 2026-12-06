@@ -9,6 +9,10 @@ consented-user pilot remain outstanding. Issue state and the feature REVIEW.md r
 
 Cairn should help the next person or agent start useful work from a repository without reconstructing the previous session. Ship that promise with reliable files and a small tool, then measure whether people actually keep using it.
 
+The next planning iteration is [parallel agents and a usable dashboard](NEXT-RELEASE.md),
+with CN-042–CN-065 and existing CN-022. It promotes worktree/canonical-ledger design from a
+deferred question into a concrete proposed architecture. Current runtime behavior is unchanged.
+
 ## Already working
 
 The release review verified 126 existing Python tests; a fresh-repository flow through initialization, dependencies, claiming, notes, completion and downstream unblocking; dashboard HTML and issue retrieval; and website lint/typechecking. These are the baseline to preserve. They do not prove concurrency safety, reliable agent execution, production website readiness or user demand.
@@ -50,7 +54,9 @@ publication. CN-041 remains open for external CI/provider evidence; no release g
 
 ## Deferred decisions
 
-- **Concurrent code-writing agents:** retain existing CN-022. A single runner is a mitigation, not full isolation. Before adding worktrees, specify how tasks, claims, merges and the canonical ledger reconcile; do not quietly fragment `.cairn` across checkouts.
+- **Concurrent code-writing agents:** retain existing CN-022. Its design is now specified in
+  [the next iteration](NEXT-RELEASE.md); execution remains deferred until those isolation and
+  integration gates are implemented and verified. The present runner remains single-run.
 - **Automatic repair or issue renumbering:** first offer precise diagnostics. Any later repair must preview affected references, preserve originals and require explicit execution.
 - **General agent-provider launcher:** add only after the portable context flow works and real users request it. Each provider needs tested authentication, argument, permission, cancellation and cost behavior.
 - **Browser prose editing:** defer until safe conflict detection exists. Reading existing project documents provides value sooner.
@@ -64,4 +70,4 @@ publication. CN-041 remains open for external CI/provider evidence; no release g
 4. Publish an alpha only after CN-041 is complete and a release action is explicitly requested. Planning does not create a tag or publish anything.
 5. Build the useful handoff features and run the opt-in pilot. Record baseline versus Cairn task accuracy, time to first useful action, stale guidance, maintenance effort and continued use. No savings claim without measurements.
 
-The [feature PRD](../.cairn/features/2026-12-04-release-readiness/PRD.md), [implementation design](../.cairn/features/2026-12-04-release-readiness/IMPLEMENTATION.md) and [user/agent flows](../.cairn/features/2026-12-04-release-readiness/FLOWS.md) define execution details. Every CN-023 through CN-041 issue is open with acceptance criteria, target files and dependency links.
+The [feature PRD](../.cairn/features/2026-12-04-release-readiness/PRD.md), [implementation design](../.cairn/features/2026-12-04-release-readiness/IMPLEMENTATION.md) and [user/agent flows](../.cairn/features/2026-12-04-release-readiness/FLOWS.md) define the preceding iteration. CN-023–CN-032 and CN-034–CN-038 were closed with local evidence; CN-033 and CN-039–CN-041 retain their outstanding evidence requirements.

@@ -22,3 +22,4 @@ Status: partially implemented; outstanding evidence is listed in Notes.
 ## Notes
 
 - 2026-12-05 Portable CLI context and agent integration documentation are implemented. No real Claude or second-provider handoff was run; the acceptance is not yet met.
+- 2026-12-06 Codex and Claude adapters plus explicit user-skill installation are now implemented. Native live-provider handoffs remain unrun; current-assistant setup rehearsal is distinct from those external adapters.

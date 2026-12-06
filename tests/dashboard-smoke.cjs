@@ -35,7 +35,7 @@ const assert = require('assert');
       const page = await browser.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
-      await page.goto(url);
+      await page.goto(url + '/legacy');
       await page.locator('.item .row').first().focus();
       await page.keyboard.press('Enter');
       await page.locator('.detail .set button').first().waitFor();
